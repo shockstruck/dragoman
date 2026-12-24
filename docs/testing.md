@@ -64,6 +64,32 @@ and the adoption SSH stay on the stack's own network, and only the controller's 
 
 `tools/lab-shots.js` screenshots the device list, the switch's panel, its port strip and Port Manager.
 
+## Stack test
+
+`tools/lab-stack.py` asks one question: does a controller adopt the simulated two-unit stack (`docs/protocol.md`,
+"Stacking"), show both units, and send per-unit port settings back? It needs no lab: the workflow `lab-stack` runs it
+on a GitHub-hosted runner with a controller and MongoDB that live only as long as the job.
+
+Start it from the repository's Actions page (`lab-stack`, "Run workflow"), or with
+`gh workflow run lab-stack.yml --ref main`. It takes no inputs and no secrets.
+
+It adopts the simulated switch as a USW Enterprise Campus 24S PoE (`USWF004`, sysid 61444: the controller's device
+database gives it the stacking capability), first as one unit, the control, then as two. In each run it gives a port
+a name, a VLAN and PoE off through the controller's API (port 2 of unit 1; with two units also port 3 of unit 2, the
+override carrying `unit_id`).
+
+The result is in the run's summary and in its artifact `lab-stack` (`report.md`, the device records and
+`system_cfg` before and after, all through `tools/sanitize-replies.py`). The last line is the verdict:
+
+| Verdict | Meaning |
+|---|---|
+| `works` | adopted, both units stored as a stack, and the changed ports of both came back in `system_cfg` |
+| `works in part: …` | adopted; what is listed did not happen |
+| `refused: …` | the control worked but the stack was not adopted, with what the controller answered |
+| `no verdict: …` | the control failed, so nothing can be said about the stack; the job fails |
+
+A green job means the test ran, not that the stack works.
+
 ## Scratch devices
 
 Lifecycle experiments (adoption, Forget, failed pushes; `docs/protocol.md`, "Lifecycle") ran without touching the
