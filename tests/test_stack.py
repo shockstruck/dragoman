@@ -56,15 +56,21 @@ class TwoUnitTest(unittest.TestCase):
         self.assertEqual(msg["stack_neighbor_table"], [])
         one, two = msg["stack_table"]
         self.assertEqual([(u["unit_id"], u["role"]) for u in (one, two)], [(1, "controller"), (2, "backup")])
+        self.assertEqual((one["mac"], one["serial"]), (msg["mac"], msg["serial"]))
+        self.assertTrue(int(two["mac"][:2], 16) & 2)             # locally administered
         for unit in (one, two):
-            self.assertTrue(int(unit["mac"][:2], 16) & 2)        # locally administered
             self.assertEqual(unit["version"], msg["version"])
             self.assertEqual(unit["serial"], unit["mac"].replace(":", "").upper())
             self.assertEqual(unit["total_max_power"], dragoman.POE_BUDGET)
-        self.assertEqual(len({one["mac"], two["mac"], msg["mac"]}), 3)
+        self.assertNotEqual(one["mac"], two["mac"])
         self.assertEqual(msg["total_max_power"], 2 * dragoman.POE_BUDGET)
         used = sum(float(u.get("poe_power_used", 0)) for u in msg["stack_table"])
         self.assertAlmostEqual(used, float(msg["poe_power_used"]), places=1)
+
+    def test_every_unit_has_its_own_mac(self):
+        table = inform(stack(4))["stack_table"]
+        self.assertEqual(len({u["mac"] for u in table}), 4)
+        self.assertEqual(len({u["serial"] for u in table}), 4)
 
     def test_port_idx_starts_at_1_on_each_unit(self):
         msg = inform(self.sim)

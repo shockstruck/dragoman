@@ -477,12 +477,20 @@ powered devices on half its connected ports, a steady draw each, power given to 
 while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
 link down.
 
-## Stacking (an experiment no controller has accepted yet)
+## Stacking (an experiment with the simulated switch)
 
 `DEVICE_STACK_UNITS=2` to `4` makes the simulated switch report a stack of that many units. No other backend does, and
-with the default, 1, the inform is that of an ordinary switch. No controller has been shown this format. It comes from
-a static reading of UniFi switch firmware 7.4.119, which shows what a switch can send or accept, not what a controller
-does with it. "Observed" below means that reading found it; "assumed" means the agent chose it.
+with the default, 1, the inform is that of an ordinary switch. The format comes from a static reading of UniFi switch
+firmware 7.4.119, which shows what a switch can send or accept, not what a controller does with it. "Observed" below
+means that reading found it; "assumed" means the agent chose it; "controller test" means the stack test showed it
+(`docs/testing.md`, "Stack test").
+
+Seen in that test, on UniFi Network 10.6.109, with a simulated switch of two units and no hardware: the controller
+adopted it, made one switch stack of it with both units as members, sent `stack.2.switch.port.P.*` for a changed port
+of unit 2, and took `unit_id` in a port override. It did so only when unit 1's `stack_table` MAC was the device's own
+`mac`. With another MAC it adopted the device but made no stack, and the setting for unit 2 port 3 arrived as plain
+`switch.port.3.*`, without a prefix, and so landed on unit 1: do not rely on per-unit settings until the controller
+shows a stack.
 
 One inform covers the whole stack:
 
@@ -497,8 +505,8 @@ One inform covers the whole stack:
 | `stack_table` | one row per unit | observed |
 | `stack_table[].unit_id` | 1 upwards | name observed; numbering assumed |
 | `stack_table[].role` | `controller` (unit 1), `backup` (unit 2), `member` | values observed; which unit gets which assumed |
-| `stack_table[].mac` | made up, locally administered, none the same as the device's `mac` | name observed; values assumed |
-| `stack_table[].serial`, `.version`, `.total_max_power`, `.poe_power_used` | the unit's own; `poe_power_used` left out when 0 | observed as per-unit values |
+| `stack_table[].mac` | unit 1: the device's `mac`; units 2 up: made up, locally administered | name observed; unit 1's value controller test (it must equal `mac`), the others assumed |
+| `stack_table[].serial`, `.version`, `.total_max_power`, `.poe_power_used` | the unit's own (unit 1's `serial` is the device's); `poe_power_used` left out when 0 | observed as per-unit values |
 | `stack_neighbor_table` | empty | name observed; its rows are not known, so none are sent |
 | top-level `total_max_power`, `poe_power_used` | the sum over the units | assumed |
 | `port_table[].unit_id` | on every row | observed |
@@ -513,7 +521,7 @@ What it takes from the controller:
 
 | Input | What the agent does | Basis |
 |---|---|---|
-| `system_cfg` `stack.N.<key>` | unit N's `<key>`; its port and stacking settings are logged, PoE and aggregation applied | prefix observed; `stack.N.switch.port.P.*` assumed |
+| `system_cfg` `stack.N.<key>` | unit N's `<key>`; its port and stacking settings are logged, PoE and aggregation applied | prefix observed; `stack.2.switch.port.P.*` controller test |
 | `system_cfg` keys without `stack.` | unit 1's, overridden by `stack.1.` | assumed |
 | `cmd` with `unit_id` | the port of that unit; a unit or port the stack lacks is ignored | `unit_id` observed for `power-cycle`; assumed for other port commands |
 | `cmd` without `unit_id` | unit 1 | assumed |

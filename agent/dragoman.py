@@ -370,11 +370,12 @@ def with_environment(body, env):
 
 def stack_inform(body, ports):
     """Turn a simulated stack's inform into UniFi's stack format: one inform, a stack_table row per unit, and every
-    port row's unit_id with port_idx from 1 on each unit (docs/protocol.md, "Stacking": an experiment)."""
+    port row's unit_id with port_idx from 1 on each unit (docs/protocol.md, "Stacking": an experiment). Unit 1 is the
+    device itself, with its MAC and serial: Network 10.6.109 made no switch stack of a unit 1 with another MAC."""
     table = []
     for unit in range(1, ports.stack_units + 1):
         used = sum(float(r.get("poe_power") or 0) for r in body["port_table"] if ports.place(r["port_idx"])[0] == unit)
-        mac = f"02:53:{MAC[9:]}:{unit:02x}"   # made up, locally administered
+        mac = MAC if unit == 1 else f"02:53:{MAC[9:]}:{unit:02x}"   # units 2 up: made up, locally administered
         entry = {"unit_id": unit, "role": {1: "controller", 2: "backup"}.get(unit, "member"), "mac": mac,
                  "serial": mac.replace(":", "").upper(), "version": body["version"],
                  "total_max_power": ports.unit_poe_budget()}

@@ -172,7 +172,7 @@ the two differ or when the code reads a variable that is not in it.
 | `DEVICE_POE_CAPS` | `35` | sim | Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough). |
 | `DEVICE_POE_BUDGET` | `400` | sim | The PoE budget in watts. |
 | `DEVICE_POE_CYCLE` | `5` | sim | Seconds a power cycle cuts a port's power. |
-| `DEVICE_STACK_UNITS` | `1` | sim | Experimental: `2`-`4` makes it report a stack of that many units, each with the port and PoE settings above (`docs/protocol.md`, "Stacking"; no controller has accepted it yet). |
+| `DEVICE_STACK_UNITS` | `1` | sim | Experimental: `2`-`4` makes it report a stack of that many units, each with the port and PoE settings above (`docs/protocol.md`, "Stacking"; UniFi Network 10.6.109 made a switch stack of two simulated units, no hardware involved). |
 | `CISCO_HOST` | required | cisco | The Catalyst's management address. |
 | `CISCO_USER` | required | cisco | Its login (privilege 15). |
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |

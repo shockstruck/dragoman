@@ -77,9 +77,7 @@ It adopts the simulated switch as a USW Enterprise Campus 24S PoE (`USWF004`, sy
 database gives it the stacking capability), first as one unit, the control, then as two. In each run it gives a port
 a name, a VLAN and PoE off through the controller's API (port 2 of unit 1; with two units also port 3 of unit 2, the
 override carrying `unit_id`). If the controller refuses the settings, they are sent once more with an empty
-`oob_port_config`: the model has an out-of-band port that the simulated switch does not claim. A third run repeats the
-two units with unit 1's `stack_table` MAC set to the device's own (`tools/lab-stack-master.py`); it is reported as a
-note and does not change the verdict.
+`oob_port_config`: the model has an out-of-band port that the simulated switch does not claim.
 
 The result is in the run's summary and in its artifact `lab-stack` (`report.md`, the device records and
 `system_cfg` before and after, all through `tools/sanitize-replies.py`). The last line is the verdict:
