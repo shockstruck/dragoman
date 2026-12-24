@@ -101,6 +101,12 @@ Against the formed stack it then tries, one at a time: port overrides with and w
 on ports of the two units, aggregation through the stack's `lag_groups` and through a port override, port mirroring
 within unit 2 and from unit 1 to unit 2, and a power-cycle of a powered port of unit 2.
 
+It then asks whether two aggregation groups can get one `lag` number, after removing every override left by the steps
+before: two override groups at once (one write, then two); an override group beside a `lag_groups` entry across the
+units, in both orders; two entries across the units; two entries each within one unit; and a native and a tagged
+network on a group's ports. Each case is undone before the next. For these steps `report.md` also gives every
+`system_cfg` line about aggregation, the whole switch stack and the aggregation fields of the device records.
+
 There is no control and no verdict. `report.md` has a section per question with each request, the controller's answer,
 the stored overrides and switch stack, and the `system_cfg` lines the step added and removed; a refused step does not
 stop the others. The artifact also holds every config from adoption until the stack settled and the config after each

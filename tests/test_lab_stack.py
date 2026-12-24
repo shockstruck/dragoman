@@ -95,6 +95,44 @@ class Settings(unittest.TestCase):
         self.assertIn("### second: accepted", text)
         self.assertIn("stack.2.switch.port.7.lag=1", text)
 
+    def test_aggregation_fields_are_found_wherever_they_sit(self):
+        record = {"flags": 1, "port_table": [{"unit_id": 2, "port_idx": 7, "op_mode": "aggregate", "lag_idx": 1},
+                                             {"unit_id": 2, "port_idx": 8, "op_mode": "switch"}],
+                  "stacking": {"lag_groups": []}}
+        self.assertEqual(lab.lag_fields(record), {"port_table[2/7].op_mode": "aggregate",
+                                                  "port_table[2/7].lag_idx": 1, "stacking.lag_groups": []})
+
+    def test_every_case_is_undone_and_a_refusal_does_not_stop_the_next(self):
+        overrides, groups, left = {}, [], []
+
+        class Steps:
+            mac = "02:00:00:00:00:01"
+
+            class api:
+                def device(mac):
+                    return {"port_overrides": [{"unit_id": 1, "port_idx": 3}]}
+
+            def ports(self, question, title, changed, drop=()):
+                for key in drop:
+                    overrides.pop(key, None)
+                overrides.update({(e["unit_id"], e["port_idx"]): e for e in changed})
+                left.append((question, len(overrides), len(groups)))
+
+            def lags(self, question, title, lag_groups):
+                groups[:] = lag_groups
+                left.append((question, len(overrides), len(groups)))
+
+        lab.lag_steps(Steps(), ("a", "b", "c"))
+        for question in lab.LAG_QUESTIONS:
+            self.assertEqual([x[1:] for x in left if x[0] == question][-1], (0, 0), question)
+
+    def test_report_shows_the_lag_lines_of_both_groups(self):
+        run = {"attempts": [{"ports_per_unit": 52, "adopted": True, "formed": True}],
+               "steps": [{"question": 10, "title": "both", "before": "a", "after": "b", "answer": {}}]}
+        text = lab.report_settings("10", run, {"b": "stack.1.switch.port.5.lag=1\nstack.2.switch.port.7.lag=1\n"})
+        block = text.split("system_cfg lines about aggregation (2)")[1]
+        self.assertIn("stack.1.switch.port.5.lag=1\nstack.2.switch.port.7.lag=1", block)
+
 
 if __name__ == "__main__":
     unittest.main()
