@@ -172,6 +172,7 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_USER` | required | cisco | Its login (privilege 15). |
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |
 | `CISCO_PORTS` | required | cisco | Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`. |
+| `CISCO_MGIG_PORTS` | unset | cisco | The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware). |
 | `CISCO_APPLY` | `0` | cisco | `1` applies the translated config; `0` only logs the commands it would send. |
 | `CISCO_SAVE` | `0` | cisco | `1` runs `write memory` after every push IOS took without an error; `0` changes the running config only. |
 | `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it; 802.1X is not claimed without it (it never closes the uplink). Never power-cycled. |

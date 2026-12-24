@@ -57,6 +57,8 @@ import lifecycle
 log = logging.getLogger("dragoman.cisco")
 
 GE_CAPS, SFP_CAPS = 1048623, 1048928   # what a real US24PRO reports for a gigabit and an SFP+ port
+MGIG_CAPS = 1049064   # multigigabit copper: 100M, 1G, 2.5G, 5G, 10G full duplex and autonegotiation; no 10M
+MAX_AGGREGATES = 32
 
 
 def ios_error(line):
@@ -77,6 +79,22 @@ def expand_ports(spec):
         kind, prefix, a, b = m.group(1), m.group(2), int(m.group(3)), int(m.group(4) or m.group(3))
         out += [f"{full[kind]}{prefix}{n}" for n in range(a, b + 1)]
     return out
+
+
+def mgig_ports(spec, ports):
+    """CISCO_MGIG_PORTS as a set of names, each a TenGigabitEthernet port of `ports` (CISCO_PORTS)."""
+    named = []
+    for part in spec.split(",") if spec else ():
+        expanded = expand_ports(part)
+        if not expanded:
+            raise ValueError(f"bad port spec {part!r}: the range runs backwards")
+        named += expanded
+    for name in named:
+        if not name.startswith("TenGigabitEthernet"):
+            raise ValueError(f"{name} is not a TenGigabitEthernet port")
+        if name not in ports:
+            raise ValueError(f"{name} is not in CISCO_PORTS")
+    return frozenset(named)
 
 
 def parse_cfg(text):
@@ -271,6 +289,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
                     lines += ["speed auto", "duplex auto"]
             else:
                 lines += ["speed auto", "duplex auto"]
+        elif p.get("autoneg") == "disabled" and p.get("speed"):
+            notes.append(f"port {idx}: speed {p['speed']} not translated on {ifname}; the switch's setting is left alone")
         pl, pn = policy.port_lines(p, idx, native, tagged)
         lines += pl + edgeport.port_lines(p, idx, notes) + cisco_acl.port_lines(acl_block)
         notes += pn
@@ -446,6 +466,7 @@ class CiscoBackend(Backend):
         self.user = os.environ["CISCO_USER"]
         self.password = os.environ["CISCO_PW"]
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
+        self.mgig = mgig_ports(os.environ.get("CISCO_MGIG_PORTS", ""), self.ports)
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.require_uplink = os.environ.get("CISCO_REQUIRE_UPLINK", "1") == "1"
         self.uplink = int(os.environ.get("CISCO_UPLINK", "0") or 0) or None   # UniFi port number, or None
@@ -462,7 +483,7 @@ class CiscoBackend(Backend):
         self.mgmt, self._hand, self._rendered_mgmt = None, (frozenset(), False), None
         # A channel takes at least two ports; one SPAN session is all the agent was proven with.
         # Layer 3 as a USW Pro Aggregation claims it (64 routed networks, 256 routes): far inside a 3850's limits.
-        self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL),
+        self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL, MAX_AGGREGATES),
                        "max_mirror_sessions": 1, "max_vlan_count": 1000, "max_l3_intf": 64,
                        "max_static_routes": 256, "max_custom_ip_acls": cisco_acl.MAX_RULES}
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
@@ -549,16 +570,17 @@ class CiscoBackend(Backend):
             i = ifs.get(name)
             s = i["stats"] if i else {}
             up = bool(i and i["up"])
-            sfp = name.startswith("TenGigabitEthernet")
+            mgig = name in self.mgig
+            sfp = name.startswith("TenGigabitEthernet") and not mgig
             mt = macs.get(name, [])
             cap = lambda k: _int(s.get(k))
             rows.append({
                 "port_idx": idx, "name": name, "enable": i["admin_up"] if i else True, "up": up,
-                "media": "SFP+" if sfp else "GE",
+                "media": "10GE" if mgig else "SFP+" if sfp else "GE",
                 # The negotiated speed; the interface's nominal one only when the negotiation is not reported.
                 "speed": ((i["speed"] or mbps(i["speed_bps"])) if up else 0) if i else 0,
                 "full_duplex": i["full_duplex"] if i else True, "autoneg": not sfp,
-                "speed_caps": SFP_CAPS if sfp else GE_CAPS,
+                "speed_caps": MGIG_CAPS if mgig else SFP_CAPS if sfp else GE_CAPS,
                 "port_caps": 0, "is_uplink": False, "flowctrl_rx": bool(i and i["flowctrl"]),
                 "flowctrl_tx": bool(i and i["flowctrl"]), "jumbo": bool(i and i["mtu"] > 1500),
                 **self._dot1x_fields(idx, name, applied),
@@ -576,7 +598,7 @@ class CiscoBackend(Backend):
                 "stp_state_change_count": [{"change_count": 0, "mst": 0}],
                 "mac_table": mt, "mac_table_count": len(mt),
                 # A cage with no module reports sfp_found false; a module's identity and DOM come from the switch.
-                **(modules.get(name) or ({"sfp_found": False} if sfp else {})),
+                **({} if mgig else modules.get(name) or ({"sfp_found": False} if sfp else {})),
             })
         # The uplink (the port toward the gateway, whose speed UniFi shows for the device): CISCO_UPLINK names the
         # UniFi port; otherwise the up port that has learned the most MAC addresses, i.e. the one facing the network.

@@ -29,11 +29,28 @@ The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
 | port `up`, `enable`, `speed`, `full_duplex`, `flowctrl_rx/tx`, `jumbo` | `Cisco-IOS-XE-interfaces-oper:interfaces/interface?fields=name;admin-status;oper-status;last-change;speed;mtu;statistics;ether-state` | Up is `oper-status: if-oper-state-ready`. Speed is `ether-state/negotiated-port-speed` (`speed-1gb`); the `speed` leaf is a nominal 1.024 Gbit/s on a gigabit port. Jumbo = MTU above 1500. One read, 1.9 s on the 24T (the ietf-interfaces read it replaces took 6 s); it is the only read made on every inform |
 | port counters | same, `statistics` | In/out octets, packet kinds, discards, errors |
 | `link_down_count` | same, `last-change` and `statistics/num-flaps` | `num-flaps` stayed 0 on every port seen, including one whose link had changed, and an admin shutdown of a never-linked port did not move it. The agent therefore also counts, across informs, an up-to-down change or a moved `last-change` on a port that stays up; the larger number is reported, from zero at agent start. `last-change` carries a different sub-second part on every read, so only whole seconds are compared. A link cycled between two informs that left no trace in `last-change` would be missed; `num-flaps` was never seen to count a real flap, so this is unproven on a switch with a link to pull |
+| port `media`, `speed_caps`, `autoneg` | the interface's name and `CISCO_MGIG_PORTS` | `GigabitEthernet`: `GE`/1048623. `TenGigabitEthernet`: `SFP+`/1048928, `autoneg` false; one named in `CISCO_MGIG_PORTS`: `10GE`/1049064, `autoneg` true (Multigigabit ports, below) |
 | `sfp_found`, `sfp_vendor`, `sfp_part`, `sfp_serial`, `sfp_rev`, `sfp_compliance` | `Cisco-IOS-XE-transceiver-oper:transceiver-oper-data` (cached 60 s) | Only modules with `present: true`; the DAC reads vendor `OEM`, part `SFP-H10GB-CU3M`, compliance `SFP-10GBase-CX1` shown as `10GBASE-CX1`. An empty cage reports `sfp_found: false`. A switch with no modules answers 204 with an empty body |
 | `sfp_temperature`, `sfp_txpower`, `sfp_rxpower`, `sfp_current` | same, `internal-temp`, `output-power/instant`, `input-power/instant`, `laser-bias-current/instant` | Left out when all four read 0.0, which is what the DAC reports (`show interfaces transceiver detail`: "Diagnostic Monitoring is not implemented"). **Not proven:** no optic with DOM was at hand, so the units (dBm, mA) are the CLI's, and the model has no supply voltage (`sfp_voltage` is never sent) |
 | `general_temperature`, `has_temperature`, `overheating` | `Cisco-IOS-XE-environment-oper:environment-sensors` (cached 30 s) | The hotter of the inlet and outlet air sensors (32 C against 22 C inlet and 39 C ASIC hotspot on the 24T). `overheating` is any temperature sensor RED. The hotspot has its own limits (yellow 105 C) and is not shown as the temperature |
 | `has_fan` | same, sensors named `FAN - ...` | Present on both. `fan_level` is not sent: the 3850 reports no fan speed (environment-oper has state `Normal` only; platform-oper's fan `speed` property reads `0C` and so does every power-supply property), so no number is invented. Fan state changes are not forwarded: UniFi's inform has no field for a failed fan |
 | `total_max_power` | none | 0, `backend.poe_budget()`: the tested Catalysts have no PoE, and a supply rating is not a PoE budget |
+
+### Multigigabit ports
+
+A `TenGigabitEthernet` port can be an SFP+ cage (3850-12XS) or multigigabit copper (WS-C3850-12X48U, 24XU), and the
+name does not say which. `CISCO_MGIG_PORTS` names the copper ones, in the same form as `CISCO_PORTS`:
+
+    CISCO_PORTS=Gi1/0/1-36,Te1/0/37-48,Te1/1/1-4
+    CISCO_MGIG_PORTS=Te1/0/37-48
+
+A named port is reported as `media: "10GE"`, `speed_caps` 1049064 (100M, 1G, 2.5G, 5G and 10G full duplex and
+autonegotiation; no 10M, as Cisco's data sheet lists these ports as 100M to 10G), `autoneg` true and no `sfp_*`
+field. Every port named must be a `TenGigabitEthernet` port in `CISCO_PORTS`, or the agent does not start. Unset,
+every `TenGigabitEthernet` port is reported as SFP+. A speed forced in UniFi on any `TenGigabitEthernet` port is
+logged and not sent, because the values IOS takes above 2.5G are not confirmed.
+
+**Not proven on hardware:** no multigigabit Catalyst has run this, and no controller has been shown these ports.
 
 Power supplies (`Power Supply A/B`: `Normal`, or `Shutdown` with no input) have no place in a UniFi inform that we
 know of; a supply changing state is logged by the agent. On both tested switches supply A is `Shutdown`: one supply
@@ -46,7 +63,8 @@ sessions` (802.1X, below). `satisfaction` is computed from the counters, `anomal
 the CLI (Alerts and aggregation state, below), and the capability masks from what the translator honours
 (`docs/protocol.md`, "Capabilities": the Catalyst claims `fw_caps` 1025, `feature_caps` 68690943, `stp_caps` 3,
 `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 for its sensor-backed `overheating`, channels up to half
-its mapped ports, 64 routed networks, 256 routes and 64 IPv4 ACL rules).
+its mapped ports and at most 32 (the limit is **not proven on hardware**), 64 routed networks, 256 routes and 64
+IPv4 ACL rules).
 
 Found while checking counters, not fixed here: on IOS-XE 16.12 the oper model's `in-unicast-pkts` is the total of
 packets received (it equals the CLI's "packets input"), and `in-broadcast-pkts` includes the multicasts (CLI:
@@ -90,6 +108,7 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | Port name | `description`, printable ASCII only and without `?` (typed on a vty, `?` calls up IOS's help and the line's echo never comes back), 200 characters at most; UniFi's defaults "Port N" / "SFP+ N" become `no description` |
 | Port with no untagged VLAN (native "None") | not translated: IOS has no trunk without a native VLAN, so the port's VLAN and spanning-tree lines stay as they are; logged |
 | Forced speed and duplex (gigabit ports) | `speed 10/100/1000`, `duplex full/half`; anything else logged, port left on auto |
+| Forced speed (`TenGigabitEthernet` ports) | not translated: logged, and the port's speed stays as the switch has it (**not proven on hardware**) |
 | Spanning tree | global mode and priority, per-port portfast, BPDU guard and filter (below) |
 | Device name (`resolv.host.1.name`) | `hostname` (see Port policy) |
 | Storm control, isolation, port security | see Port policy |
