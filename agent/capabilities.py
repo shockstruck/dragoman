@@ -43,6 +43,13 @@ SW_KEEPALIVE_LOOP_PROTECTION = 1048576
 SW_PROAV_QOS = 8388608         # the port editor's QoS profiles (Pro AV)
 SW_IGMP_SNOOPING_ADVANCED = 67108864
 
+# Stacking (experiment, docs/protocol.md "Stacking"): claimed only by the simulated switch with DEVICE_STACK_UNITS
+# above 1, through stack_claim(), so no backend's `features` can name it.
+SW_STACKING = 134217728        # switch_caps.feature_caps
+STACK_CAPS = 139042888         # switch_caps.stack_caps: copied from firmware, not understood
+MAX_STACK_UNIT = 4             # switch_caps.max_stack_unit
+STACK_MAX_AGGREGATES = 32      # a stack's max_aggregate_sessions is capped here
+
 # switch_caps.feature_caps2
 SW2_LINK_DEBOUNCE = 1
 
@@ -156,6 +163,14 @@ def inform_fields(features, **limits):
             switch[key] = value
     return {"fw_caps": b["fw_caps"], "fw2_caps": 0, "fw3_caps": 0, "hw_caps": 0, "sys_error_caps": b["sys_error_caps"],
             "switch_caps": switch}
+
+
+def stack_claim(fields):
+    """inform_fields()'s result with the stacking claim added."""
+    switch = fields["switch_caps"]
+    switch["feature_caps"] |= SW_STACKING
+    switch.update(stack_caps=STACK_CAPS, max_stack_unit=MAX_STACK_UNIT)
+    return fields
 
 
 def names(field, value):
