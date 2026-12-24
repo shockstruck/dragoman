@@ -444,8 +444,9 @@ link down.
 
 ## Stacking (an experiment with the simulated switch)
 
-`DEVICE_STACK_UNITS=2` to `4` makes the simulated switch report a stack of that many units. No other backend does, and
-with the default, 1, the inform is that of an ordinary switch. The format comes from a static reading of UniFi switch
+`DEVICE_STACK_UNITS=2` to `4` makes the simulated switch report a stack of that many units; with the default, 1, its
+inform is that of an ordinary switch. The Catalyst backend reports its members as a stack with `CISCO_STACK=1`, which is
+not proven on hardware (`docs/cisco.md`). The format comes from a static reading of UniFi switch
 firmware 7.4.119, which shows what a switch can send or accept, not what a controller does with it. "Observed" below
 means that reading found it; "assumed" means the agent chose it; "controller test" means the stack test showed it
 (`docs/testing.md`, "Stack test").
@@ -489,7 +490,7 @@ What it takes from the controller:
 | `system_cfg` `stack.N.<key>` | unit N's `<key>`; its port and stacking settings are logged, PoE and aggregation applied | prefix observed; `stack.2.switch.port.P.*` controller test |
 | `system_cfg` keys without `stack.` | unit 1's, overridden by `stack.1.` | assumed |
 | `cmd` with `unit_id` | the port of that unit; a unit or port the stack lacks is ignored | `unit_id` observed for `power-cycle`; assumed for other port commands |
-| `cmd` without `unit_id` | unit 1 | assumed |
+| `cmd` without `unit_id` | the simulated switch takes it as unit 1's; the Catalyst ignores a port command | assumed |
 | restart, locate | the whole stack, whatever `unit_id` says | observed default `all`; a single unit is not imitated |
 
 ### What a stack of 48-port units is sent (controller test)
@@ -517,8 +518,31 @@ just that.
   `"lag_groups": []` removes it (`opmode=switch`, no `lag` line).
 - **Aggregation within one unit** takes either call. A `lag_groups` entry with one `unit_lags` item (unit 2, ports 13
   and 14) and a port override (`{"unit_id": 2, "port_idx": 7, "op_mode": "aggregate", "aggregate_members": [7, 8]}`,
-  stored with `lag_idx` 1) both give `stack.2.switch.port.P.opmode=aggregate` and `.lag=1` on each member. The two were
-  tried one after the other, so whether their `lag` numbers can collide when both are set is not tested.
+  stored with `lag_idx` 1) both give `stack.2.switch.port.P.opmode=aggregate` and `.lag=1` on each member.
+- **The `lag` number does not identify a group.** The controller numbered two override groups on different units 1
+  and 2. It took a `lag_groups` entry's `lag_idx` as sent, and did not compare it with the override groups. With an
+  override group (ports 7 and 8 of unit 2, `lag_idx` 1) and a `lag_groups` entry across the units with `lag_idx` 1,
+  made in either order, both were accepted and the units were sent one number for the two groups:
+
+      stack.1.switch.port.5.lag=1
+      stack.2.switch.port.5.lag=1
+      stack.2.switch.port.7.lag=1
+      stack.2.switch.port.8.lag=1
+
+  With `lag_idx` 2 on the entry, ports 5 got `lag=2`. Two `lag_groups` entries with `lag_idx` 1 and 2 kept those
+  numbers, whether both spanned the units or each lay within one. Two entries with the same `lag_idx` were not tried.
+- **Telling two groups with one number apart.** Nothing in `system_cfg` does: ports 5, 7 and 8 of unit 2 carry the
+  same aggregation lines. The controller's API does: `port_overrides` holds the override group (`unit_id`, `port_idx`,
+  `aggregate_members`, `lag_idx`) and the switch stack's `lag_groups` the units and ports of the other. The device
+  record's `link_aggregation_groups` lists entries by `unit_id` and `lag_idx`, with `type` `lag` for an override group
+  and `stacking` for a `lag_groups` entry, but while both kinds were set it listed the override group only. The
+  simulated switch, which groups by number alone, reported port 5 of unit 1 as the first of a group of 4.
+- **Settings of a group** reach the units as VLAN lines (`pvid` and `switch.vlan.<index>.port.P.mode`) on every member
+  port. Native and tagged networks in the override that makes a group (ports 7 and 8 of unit 2) gave them to both
+  ports. For a `lag_groups` entry (port 5 of each unit) they are a port override: on unit 1's port 5 it gave the lines
+  to port 5 of both units; on unit 2's port 5 alone it gave none to either; on both it did the same as on unit 1's.
+  Groups with more than one port on a unit of an entry across units, or with other port numbers on unit 1, were not
+  tried.
 - **A port without a `poe=` line.** In those two groups the second port of unit 2 (8 and 14) lost its `poe=auto`
   line, and so did a mirror's destination port. The ports of the group across units kept theirs.
 - **Mirroring** is a port override with `op_mode` `mirror` and `mirror_port_idx`:
