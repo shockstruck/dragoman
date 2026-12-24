@@ -6,6 +6,8 @@
 Needs Docker, the agent image `dragoman:lab` (docker build -t dragoman:lab agent/) and requirements-dev.txt. It
 starts a throwaway controller with its MongoDB, adopts the simulated switch as a stackable model, first as one
 unit (the control) and then as two, changes a port on each unit and records what the controller stored and sent.
+A third run repeats the two units with unit 1's MAC the device's own (tools/lab-stack-master.py); the verdict is
+about the second, the agent as it is.
 .github/workflows/lab-stack.yml runs it on a GitHub-hosted runner; it has nothing to do with a real controller.
 
 The controller's logs hold the database password and are never read. Credentials are made up for the run. What is
@@ -47,7 +49,8 @@ CHANGES = ((1, 2), (2, 3))
 DEVICE_FIELDS = ("mac", "model", "name", "state", "adopted", "version", "unsupported", "unsupported_reason",
                  "model_incompatible", "upgradable", "cfgversion", "num_port", "total_max_power", "stacking",
                  "stacking_group_id", "stack_table", "stack_unit", "stack_unit_count", "stack_unit_limit",
-                 "stack_unit_limit_exceeded", "stack_neighbor_table", "port_overrides")
+                 "stack_unit_limit_exceeded", "stack_neighbor_table", "port_overrides", "oob_port_config", "switch_caps")
+STACK_FIELDS = ("stacking", "stacking_group_id", "stack_unit_count", "stack_table")
 PORT_FIELDS = ("unit_id", "port_idx", "name", "media", "poe_mode", "native_networkconf_id", "forward",
                "tagged_vlan_mgmt")
 
@@ -192,12 +195,16 @@ print("CREATED");
         raise RuntimeError(f"admin login refused: {creds.hide(str(again))}")
 
 
-def start_sim(folder, mac, units):
+def start_sim(folder, mac, units, variant=False):
     env = env_file(folder, "sim.env", {
         "DEVICE_BACKEND": "sim", "DEVICE_MAC": mac, "INFORM_URL": f"http://{CONTROLLER_IP}:8080/inform",
         "DEVICE_STACK_UNITS": str(units), "DEVICE_CFG_HISTORY": "20", **MODEL})
+    mount, command = [], []
+    if variant:
+        mount = ["-v", f"{os.path.join(TOOLS, 'lab-stack-master.py')}:/lab/shim.py:ro"]
+        command = ["python", "/lab/shim.py"]
     docker("run", "-d", "--name", SIM, "--network", NETWORK, "--ip", SIM_IP, "--env-file", env,
-           "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "-v", f"{VOLUME}:/state", AGENT_IMAGE)
+           "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "-v", f"{VOLUME}:/state", *mount, AGENT_IMAGE, *command)
 
 
 def stop_sim(api, mac):
@@ -215,6 +222,7 @@ def record_of(device):
     if not device:
         return None
     out = {k: device[k] for k in DEVICE_FIELDS if k in device}
+    out["record_fields"] = sorted(device)
     out["port_table"] = [{k: p[k] for k in PORT_FIELDS if k in p} for p in device.get("port_table", [])]
     return out
 
@@ -241,11 +249,35 @@ def port_override(unit, idx, stacked, network_id):
     return entry
 
 
-def run_switch(folder, api, mac, units, network_id):
+def v2_record(api, mac):
+    """What the web UI reads of the device's stack (the v2 device list)."""
+    for d in api.call("/v2/api/site/default/device").get("network_devices", []):
+        if d.get("mac") == mac:
+            return {k: d[k] for k in STACK_FIELDS if k in d}
+    return None
+
+
+def set_ports(api, device, changed):
+    """PUT the overrides; returns every answer. The controller refuses a switch that claims no out-of-band port while
+    its record holds a config for one, so a refused request is sent again with that list emptied."""
+    keys = {(e.get("unit_id"), e["port_idx"]) for e in changed}
+    kept = [e for e in device.get("port_overrides", []) if (e.get("unit_id"), e.get("port_idx")) not in keys]
+    answers = []
+    for extra in ({}, {"oob_port_config": []}):
+        meta = api.call(f"/api/s/default/rest/device/{device['_id']}", {"port_overrides": kept + changed, **extra},
+                        method="PUT").get("meta") or {}
+        answers.append({"also_sent": extra, **meta})
+        log(f"port overrides{' with ' + json.dumps(extra) if extra else ''}: {meta.get('rc')} {meta.get('msg', '')}")
+        if meta.get("rc") == "ok":
+            break
+    return answers
+
+
+def run_switch(folder, api, mac, units, network_id, variant=False):
     """Adopt the simulated switch with `units` units, change its ports; returns (what happened, the config texts)."""
     out, cfgs = {"units": units}, {}
-    log(f"--- {units} unit(s)")
-    start_sim(folder, mac, units)
+    log(f"--- {units} unit(s){', unit 1 with the device MAC' if variant else ''}")
+    start_sim(folder, mac, units, variant)
 
     def pending():
         d = api.device(mac)
@@ -265,20 +297,20 @@ def run_switch(folder, api, mac, units, network_id):
         out["adopted"] = False
     if out["adopted"]:
         settle(api, mac, "")
+        if units > 1:
+            wait_for("a switch stack", lambda: api.call("/v2/api/site/default/stacking"), 60)
+            settle(api, mac, "")
         cfgs["before"] = system_cfg()
         out["device_adopted"] = record_of(api.device(mac))
-        d = api.device(mac)
         changed = [port_override(u, i, units > 1, network_id) for u, i in CHANGES if u <= units]
-        keys = {(e.get("unit_id"), e["port_idx"]) for e in changed}
-        kept = [e for e in d.get("port_overrides", []) if (e.get("unit_id"), e.get("port_idx")) not in keys]
         out["override_sent"] = changed
-        out["override_answer"] = api.call(f"/api/s/default/rest/device/{d['_id']}",
-                                          {"port_overrides": kept + changed}, method="PUT").get("meta")
-        log(f"port overrides: {out['override_answer']}")
-        if (out["override_answer"] or {}).get("rc") == "ok":
+        out["override_answers"] = set_ports(api, api.device(mac), changed)
+        out["override_answer"] = out["override_answers"][-1]
+        if out["override_answer"].get("rc") == "ok":
             settle(api, mac, cfgs["before"])
         cfgs["after"] = system_cfg()
     out["device"] = record_of(api.device(mac))
+    out["v2_device"] = v2_record(api, mac)
     out["switch_stacks"] = api.call("/v2/api/site/default/stacking")
     lines = docker("logs", SIM, check=False).splitlines()
     out["agent_log"] = lines[-200:]
@@ -335,10 +367,12 @@ def missing(run, cfgs):
     if stored != {u: PORTS_PER_UNIT for u in range(1, units + 1)}:
         out.append(f"the port table holds {stored or 'no ports'} (unit: ports), not {PORTS_PER_UNIT} on each of {units}")
     if units > 1:
-        members = ((device or {}).get("stacking") or {}).get("members") or (device or {}).get("stack_table") or []
+        seen = run.get("v2_device") or {}
+        members = ((device or {}).get("stacking") or seen.get("stacking") or {}).get("members") \
+            or (device or {}).get("stack_table") or []
         if len(members) != units:
             out.append(f"the device record lists {len(members)} stack member(s), not {units}")
-        if not (device or {}).get("stacking_group_id") and not run.get("switch_stacks"):
+        if not ((device or {}).get("stacking_group_id") or seen.get("stacking_group_id") or run.get("switch_stacks")):
             out.append("the controller made no switch stack of it")
     changed = added(cfgs.get("before", ""), cfgs.get("after", ""))
     for unit, port in CHANGES:
@@ -379,7 +413,21 @@ def block(title, lines):
             "</details>", ""]
 
 
-def report(version, runs, line):
+def notes(stack, variant, variant_cfgs):
+    """Lines under the verdict that do not change it."""
+    out = []
+    answers = stack.get("override_answers") or []
+    if len(answers) > 1 and answers[-1].get("rc") == "ok":
+        out.append(f"port settings were refused ({answers[0].get('msg')}) until sent with an empty oob_port_config")
+    if variant:
+        lacking = missing(variant, variant_cfgs)
+        result = "works" if not lacking else "; ".join(lacking) if not variant["adopted"] else \
+            "works in part: " + "; ".join(lacking)
+        out.append(f"variant, unit 1's stack_table MAC = the device's MAC: {result}")
+    return out
+
+
+def report(version, runs, line, under=()):
     out = ["# Stack test", "", f"Controller: UniFi Network {version}. Model: {MODEL['DEVICE_MODEL_DISPLAY']} "
            f"(`{MODEL['DEVICE_MODEL']}`).", ""]
     for name, (run, cfgs) in runs.items():
@@ -388,9 +436,11 @@ def report(version, runs, line):
         out += [f"## {name}", "", f"- adopted: {'yes' if run['adopted'] else 'no'} (state {device.get('state')})",
                 f"- ports stored (unit: ports): {units_of(device)}",
                 f"- stack members: {json.dumps((device.get('stacking') or {}).get('members'))}",
+                f"- stack in the v2 device list: {json.dumps(run.get('v2_device'))[:2000]}",
                 f"- stacking_group_id: {device.get('stacking_group_id')}",
                 f"- switch stacks: {json.dumps(run.get('switch_stacks'))[:1000]}",
-                f"- port settings answer: {json.dumps(run.get('override_answer'))}",
+                f"- port settings answers: {json.dumps(run.get('override_answers'))}",
+                f"- out-of-band port config in the record: {json.dumps(device.get('oob_port_config'))}",
                 f"- stored overrides: {json.dumps(device.get('port_overrides'))[:2000]}", ""]
         out += block("system_cfg lines added by the port settings", added(before, after))
         out += block("system_cfg lines removed by them", removed(before, after))
@@ -399,7 +449,7 @@ def report(version, runs, line):
             out += block("other system_cfg lines that mention a stack",
                          [l for l in cfg_lines(after) if "stack" in l and not l.startswith("stack.2.")])
         out += block("agent log, last lines", run.get("agent_log", [])[-40:])
-    out += ["## Verdict", "", line, ""]
+    out += ["## Verdict", "", *[f"- note: {n}" for n in under], "", line, ""]
     return "\n".join(out)
 
 
@@ -451,6 +501,8 @@ def main():
             control = run_switch(folder, api, "02:4e:49:43:00:01", 1, network_id)
             stop_sim(api, "02:4e:49:43:00:01")
             stack = run_switch(folder, api, "02:4e:49:43:00:02", 2, network_id)
+            stop_sim(api, "02:4e:49:43:00:02")
+            variant = run_switch(folder, api, "02:4e:49:43:00:03", 2, network_id, variant=True)
         except Exception as exc:
             sys.exit(creds.hide(f"the test could not run: {type(exc).__name__}: {exc}"))
         finally:
@@ -458,9 +510,9 @@ def main():
                 docker("rm", "-f", "-v", name, check=False)
             docker("volume", "rm", "-f", VOLUME, check=False)
             docker("network", "rm", NETWORK, check=False)
-        clean = scrub(folder, args.out, {"control": control, "stack": stack}, creds)
+        clean = scrub(folder, args.out, {"control": control, "stack": stack, "variant": variant}, creds)
     code, line = verdict(*clean["control"], *clean["stack"])
-    text = report(version, clean, line)
+    text = report(version, clean, line, notes(clean["stack"][0], *clean["variant"]))
     with open(os.path.join(args.out, "report.md"), "w") as fh:
         fh.write(text)
     print(text)

@@ -49,6 +49,13 @@ class Verdict(unittest.TestCase):
         self.assertIn("0 stack member(s)", line)
         self.assertIn("no switch stack", line)
 
+    def test_notes_leave_the_verdict_to_the_agent_as_it_is(self):
+        stack = run(2)
+        stack["override_answers"] = [{"rc": "error", "msg": "api.err.Example"}, {"rc": "ok"}]
+        first, second = lab.notes(stack, run(2), TWO)
+        self.assertIn("api.err.Example", first)
+        self.assertTrue(second.endswith("the device's MAC: works"))
+
     def test_a_unit_1_line_does_not_count_for_unit_2(self):
         self.assertFalse(lab.sent_to(2, 3, ["switch.port.3.name=x", "stack.1.switch.port.3.name=x"]))
         self.assertTrue(lab.sent_to(1, 3, ["stack.1.switch.port.3.name=x"]))
