@@ -1,9 +1,16 @@
-# Does a UniFi Network controller accept the simulated two-unit stack? Started by hand only; it runs a throwaway
-# controller inside the job (tools/lab-stack.py, docs/testing.md "Stack test"), uses no secrets and publishes nothing.
+# Does a UniFi Network controller accept the simulated two-unit stack, and what does it send one? Started by hand
+# only; it runs a throwaway controller inside the job (tools/lab-stack.py, docs/testing.md "Stack test" and "Stack
+# settings"), uses no secrets and publishes nothing.
 name: lab-stack
 
 on:
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: "stack: does the controller accept the stack. stack-48: what it sends a stack of 48-port units."
+        type: choice
+        options: [stack, stack-48]
+        default: stack
 
 permissions:
   contents: read
@@ -25,7 +32,9 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements-dev.txt
       - run: docker build -t dragoman:lab agent/
-      - run: python tools/lab-stack.py --out "$RUNNER_TEMP/lab-stack"
+      - run: python tools/lab-stack.py --out "$RUNNER_TEMP/lab-stack" --scenario "$SCENARIO"
+        env:
+          SCENARIO: ${{ inputs.scenario || 'stack' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

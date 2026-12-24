@@ -71,7 +71,8 @@ and the adoption SSH stay on the stack's own network, and only the controller's 
 on a GitHub-hosted runner with a controller and MongoDB that live only as long as the job.
 
 Start it from the repository's Actions page (`lab-stack`, "Run workflow"), or with
-`gh workflow run lab-stack.yml --ref main`. It takes no inputs and no secrets.
+`gh workflow run lab-stack.yml --ref main`. Its one input, `scenario`, is `stack` by default (this test) or
+`stack-48` ("Stack settings" below), and it takes no secrets.
 
 It adopts the simulated switch as a USW Enterprise Campus 24S PoE (`USWF004`, sysid 61444: the controller's device
 database gives it the stacking capability), first as one unit, the control, then as two. In each run it gives a port
@@ -90,6 +91,20 @@ The result is in the run's summary and in its artifact `lab-stack` (`report.md`,
 | `no verdict: …` | the control failed, so nothing can be said about the stack; the job fails |
 
 A green job means the test ran, not that the stack works.
+
+## Stack settings
+
+`gh workflow run lab-stack.yml --ref main -f scenario=stack-48` (or `tools/lab-stack.py --scenario stack-48`) asks
+what the controller sends a stack of 48-port units. It adopts two simulated units as a USW Enterprise Campus 48S PoE
+(`USWF006`, sysid 61446), 52 ports each (48 copper, 4 SFP+), or, if no stack forms, 54 (every port the model has).
+Against the formed stack it then tries, one at a time: port overrides with and without `unit_id`, different networks
+on ports of the two units, aggregation through the stack's `lag_groups` and through a port override, port mirroring
+within unit 2 and from unit 1 to unit 2, and a power-cycle of a powered port of unit 2.
+
+There is no control and no verdict. `report.md` has a section per question with each request, the controller's answer,
+the stored overrides and switch stack, and the `system_cfg` lines the step added and removed; a refused step does not
+stop the others. The artifact also holds every config from adoption until the stack settled and the config after each
+step. The job fails only when no stack forms.
 
 ## Scratch devices
 
