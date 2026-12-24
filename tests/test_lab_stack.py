@@ -64,5 +64,37 @@ class Verdict(unittest.TestCase):
         self.assertNotIn(creds.db, creds.hide(f"mongodb://unifi:{creds.db}@lab-mongo"))
 
 
+class Settings(unittest.TestCase):
+    def test_a_stack_needs_two_units(self):
+        self.assertTrue(lab.formed([{"units": [{"index": 1}, {"index": 2}]}]))
+        self.assertFalse(lab.formed([{"units": [{"index": 1}]}]))
+        self.assertFalse(lab.formed({"meta": {"rc": "error"}}))
+
+    def test_accepted_reads_both_apis(self):
+        self.assertTrue(lab.accepted([{"also_sent": {}, "rc": "error"}, {"also_sent": {}, "rc": "ok"}]))
+        self.assertFalse(lab.accepted([{"also_sent": {}, "rc": "error"}]))
+        self.assertTrue(lab.accepted({"_id": "1", "lag_groups": []}))
+        self.assertFalse(lab.accepted({"meta": {"rc": "error", "http": 400}}))
+
+    def test_vlan_indexes_are_read_by_unit(self):
+        text = "stack.1.switch.vlan.2.id=30\nstack.2.switch.vlan.3.id=30\nstack.2.switch.vlan.3.port.1.mode=tagged"
+        self.assertEqual(lab.vlan_indexes(text), {1: {2: 30}, 2: {3: 30}})
+
+    def test_config_shape_counts_lines_without_a_unit(self):
+        self.assertEqual(lab.config_shape("# x\nswitch.port.1.name=a\n"),
+                         {"lines": 1, "stack.status": None, "switch.port. lines without stack.": 1, "units": []})
+        shape = lab.config_shape("stack.status=enabled\nstack.2.switch.port.1.name=a\n")
+        self.assertEqual((shape["stack.status"], shape["units"]), ("enabled", [2]))
+
+    def test_report_keeps_a_failed_step_apart_from_the_rest(self):
+        run = {"attempts": [{"ports_per_unit": 52, "adopted": True, "formed": True}], "steps": [
+            {"question": 2, "title": "first", "before": "a", "after": "b", "error": "RuntimeError: x"},
+            {"question": 3, "title": "second", "before": "b", "after": "c", "answer": {}}]}
+        text = lab.report_settings("10", run, {"b": "", "c": "stack.2.switch.port.7.lag=1\n"})
+        self.assertIn("### first: not determinable: RuntimeError: x", text)
+        self.assertIn("### second: accepted", text)
+        self.assertIn("stack.2.switch.port.7.lag=1", text)
+
+
 if __name__ == "__main__":
     unittest.main()

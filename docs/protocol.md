@@ -527,6 +527,54 @@ What it takes from the controller:
 | `cmd` without `unit_id` | unit 1 | assumed |
 | restart, locate | the whole stack, whatever `unit_id` says | observed default `all`; a single unit is not imitated |
 
+### What a stack of 48-port units is sent (controller test)
+
+Seen on UniFi Network 10.6.109 with two simulated units claiming to be a USW Enterprise Campus 48S PoE (`USWF006`),
+52 ports each (48 copper, 4 SFP+), and no hardware (`docs/testing.md`, "Stack settings"). One run; "not tested" means
+just that.
+
+- **Forming the stack.** The controller formed it with 52 ports a unit, although the model has 54 and an out-of-band
+  port. From adoption until the stack had settled one config arrived. It already held `stack.status=enabled`, and no
+  `switch.` line without a `stack.N.` prefix.
+- **Aggregation across units** is the switch stack's own setting, not a port override:
+
+      PUT /v2/api/site/default/stacking/<stack id>
+      {"_id": "<stack id>", "lag_groups": [{"lag_idx": 1, "unit_lags": [
+          {"unit_index": 1, "ports": [5]}, {"unit_index": 2, "ports": [5]}]}]}
+
+  The controller keeps `lag_groups` on the stack object, and each unit is sent the same `lag` number:
+
+      stack.1.switch.port.5.opmode=aggregate
+      stack.1.switch.port.5.lag=1
+      stack.2.switch.port.5.opmode=aggregate
+      stack.2.switch.port.5.lag=1
+
+  `"lag_groups": []` removes it (`opmode=switch`, no `lag` line).
+- **Aggregation within one unit** takes either call. A `lag_groups` entry with one `unit_lags` item (unit 2, ports 13
+  and 14) and a port override (`{"unit_id": 2, "port_idx": 7, "op_mode": "aggregate", "aggregate_members": [7, 8]}`,
+  stored with `lag_idx` 1) both give `stack.2.switch.port.P.opmode=aggregate` and `.lag=1` on each member. The two were
+  tried one after the other, so whether their `lag` numbers can collide when both are set is not tested.
+- **A port without a `poe=` line.** In those two groups the second port of unit 2 (8 and 14) lost its `poe=auto`
+  line, and so did a mirror's destination port. The ports of the group across units kept theirs.
+- **Mirroring** is a port override with `op_mode` `mirror` and `mirror_port_idx`:
+
+      stack.2.switch.port.10.opmode=mirror
+      stack.2.switch.port.10.mirror_port=9
+
+  The source has no unit. A unit 2 destination with a unit 1 port as the intended source, plus a made-up
+  `mirror_unit_id`, was accepted, but the field was not stored and the line was a bare `mirror_port=15` under
+  `stack.2.`. No way to mirror across units was found.
+- **VLAN indexes** were the same on both units (1 → VLAN 1, 2 → 30, 3 → 40, 4 → 50) with different networks allowed on
+  their ports: each unit lists every network, and only `stack.N.switch.vlan.<index>.port.P.mode` differs. That they
+  always match is not proven, so match VLANs by id.
+- **Port overrides** are told apart by `unit_id` and `port_idx`: port 3 of unit 1 and port 3 of unit 2 are both kept.
+  An entry without `unit_id` was accepted and stored without one, but changed no `system_cfg` line on either unit,
+  whether or not the units' own entries for that port existed. The model has an out-of-band port that the simulated
+  switch does not claim, so the first write was refused (`api.err.OobPortNotSupported`) until sent with
+  `"oob_port_config": []`.
+- **Power-cycle.** `POST /api/s/default/cmd/devmgr` with `{"cmd": "power-cycle", "mac": ..., "port_idx": 7,
+  "unit_id": 2}` reaches the device as `{"_type": "cmd", "cmd": "power-cycle", "port": 7, "unit_id": 2, ...}`.
+
 ## Device SSH
 
 A real device takes the factory login `ubnt` / `ubnt` until it is adopted. The site's device credentials then
