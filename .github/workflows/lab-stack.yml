@@ -4,8 +4,6 @@
 name: lab-stack
 
 on:
-  push:
-    branches: ["agent/platform-gitops-junior/b77c216e28a8"]
   workflow_dispatch:
     inputs:
       scenario:
@@ -36,7 +34,7 @@ jobs:
       - run: docker build -t dragoman:lab agent/
       - run: python tools/lab-stack.py --out "$RUNNER_TEMP/lab-stack" --scenario "$SCENARIO"
         env:
-          SCENARIO: ${{ inputs.scenario || 'stack-48' }}
+          SCENARIO: ${{ inputs.scenario || 'stack' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
