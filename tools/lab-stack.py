@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Does a UniFi Network controller accept the simulated stack? (docs/testing.md, "Stack test")
 
-    python3 tools/lab-stack.py --out DIR
+    python3 tools/lab-stack.py --out DIR [--scenario stack|stack-48]
 
 Needs Docker, the agent image `dragoman:lab` (docker build -t dragoman:lab agent/) and requirements-dev.txt. It
 starts a throwaway controller with its MongoDB, adopts the simulated switch as a stackable model, first as one
 unit (the control) and then as two, changes a port on each unit and records what the controller stored and sent.
+With --scenario stack-48 it asks instead what the controller sends a stack of two 48-port units (docs/testing.md,
+"Stack settings"): no control and no verdict, one answer per question.
 .github/workflows/lab-stack.yml runs it on a GitHub-hosted runner; it has nothing to do with a real controller.
 
 The controller's logs hold the database password and are never read. Credentials are made up for the run. What is
 collected goes to a private directory, then through tools/sanitize-replies.py into DIR; the report is written from
-the scrubbed copies only. Exit 0 with a verdict, 1 when the control run fails and nothing can be concluded.
+the scrubbed copies only. Exit 0 with a verdict, 1 when the control run fails and nothing can be concluded; with
+stack-48, 1 when no switch stack formed.
 """
 
 import argparse
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import ssl
 import subprocess
@@ -42,6 +46,23 @@ MODEL = {"DEVICE_MODEL": "USWF004", "DEVICE_MODEL_DISPLAY": "Switch Enterprise C
          "DEVICE_SFP_PORTS": "6", "DEVICE_COPPER_MEDIA": "2P5GE", "DEVICE_COPPER_CAPS": "1048687",
          "DEVICE_COPPER_SPEED": "2500"}
 PORTS_PER_UNIT = 30
+# ECS-48S-PoE, from the same database: 48 copper ports, 4 SFP28 and 2 QSFP28 cages, STACKING and PoE.
+MODEL_48 = {**MODEL, "DEVICE_MODEL": "USWF006", "DEVICE_MODEL_DISPLAY": "Switch Enterprise Campus 48S PoE",
+            "DEVICE_SYSID": str(0xf006), "DEVICE_COPPER_PORTS": "48", "DEVICE_COPPER_MEDIA": "GE",
+            "DEVICE_COPPER_CAPS": "1048623", "DEVICE_COPPER_SPEED": "1000"}
+# (ports each unit reports, of them in cages): 48 and 4 cages first, then every port the model has.
+SHAPES = ((52, 4), (54, 6))
+QUESTIONS = {
+    1: "Does the controller form a stack of two 48-port units?",
+    2: "Aggregation across units",
+    3: "Aggregation within unit 2",
+    4: "Port mirroring",
+    5: "VLAN indexes",
+    6: "Order of events between adoption and the stack",
+    7: "Port overrides by unit",
+    8: "Power-cycle of a unit 2 port",
+}
+STACKING = "/v2/api/site/default/stacking"
 # One port changed on each unit: (unit_id, port_idx). The control switch has unit 1's only.
 CHANGES = ((1, 2), (2, 3))
 DEVICE_FIELDS = ("mac", "model", "name", "state", "adopted", "version", "unsupported", "unsupported_reason",
@@ -193,10 +214,10 @@ print("CREATED");
         raise RuntimeError(f"admin login refused: {creds.hide(str(again))}")
 
 
-def start_sim(folder, mac, units):
+def start_sim(folder, mac, units, model=MODEL, history=20):
     env = env_file(folder, "sim.env", {
         "DEVICE_BACKEND": "sim", "DEVICE_MAC": mac, "INFORM_URL": f"http://{CONTROLLER_IP}:8080/inform",
-        "DEVICE_STACK_UNITS": str(units), "DEVICE_CFG_HISTORY": "20", **MODEL})
+        "DEVICE_STACK_UNITS": str(units), "DEVICE_CFG_HISTORY": str(history), **model})
     docker("run", "-d", "--name", SIM, "--network", NETWORK, "--ip", SIM_IP, "--env-file", env,
            "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "-v", f"{VOLUME}:/state", AGENT_IMAGE)
 
@@ -221,9 +242,9 @@ def record_of(device):
     return out
 
 
-def settle(api, mac, previous):
+def settle(api, mac, previous, timeout=180):
     """Wait until a config other than `previous` has arrived and stopped changing."""
-    wait_for("a new config", lambda: system_cfg() not in ("", previous), 180)
+    wait_for("a new config", lambda: system_cfg() not in ("", previous), timeout)
     last = [None]
 
     def steady():
@@ -251,10 +272,10 @@ def v2_record(api, mac):
     return None
 
 
-def set_ports(api, device, changed):
+def set_ports(api, device, changed, drop=()):
     """PUT the overrides; returns every answer. The controller refuses a switch that claims no out-of-band port while
     its record holds a config for one, so a refused request is sent again with that list emptied."""
-    keys = {(e.get("unit_id"), e["port_idx"]) for e in changed}
+    keys = {(e.get("unit_id"), e["port_idx"]) for e in changed} | set(drop)
     kept = [e for e in device.get("port_overrides", []) if (e.get("unit_id"), e.get("port_idx")) not in keys]
     answers = []
     for extra in ({}, {"oob_port_config": []}):
@@ -267,11 +288,9 @@ def set_ports(api, device, changed):
     return answers
 
 
-def run_switch(folder, api, mac, units, network_id):
-    """Adopt the simulated switch with `units` units, change its ports; returns (what happened, the config texts)."""
-    out, cfgs = {"units": units}, {}
-    log(f"--- {units} unit(s)")
-    start_sim(folder, mac, units)
+def adopt(api, mac):
+    """Adopt the started switch once it shows as pending; returns what happened."""
+    out = {}
 
     def pending():
         d = api.device(mac)
@@ -289,6 +308,16 @@ def run_switch(folder, api, mac, units, network_id):
         out["adopted"] = bool(wait_for("adoption", connected, 300))
     else:
         out["adopted"] = False
+    return out
+
+
+def run_switch(folder, api, mac, units, network_id):
+    """Adopt the simulated switch with `units` units, change its ports; returns (what happened, the config texts)."""
+    out, cfgs = {"units": units}, {}
+    log(f"--- {units} unit(s)")
+    start_sim(folder, mac, units)
+
+    out.update(adopt(api, mac))
     if out["adopted"]:
         settle(api, mac, "")
         if units > 1:
@@ -442,6 +471,245 @@ def report(version, runs, line, under=()):
     return "\n".join(out)
 
 
+# --- what the controller sends a 48-port stack ----------------------------------------------------------------------
+
+def formed(stacks):
+    """Whether the v2 API's answer holds a switch stack of two units."""
+    return isinstance(stacks, list) and any(len(s.get("units") or []) == 2 for s in stacks)
+
+
+def accepted(answer):
+    """Whether a write was taken: the legacy API's list of attempts, or the v2 API's answer."""
+    if isinstance(answer, list) and answer and "also_sent" in answer[-1]:
+        return answer[-1].get("rc") == "ok"
+    meta = answer.get("meta") if isinstance(answer, dict) else None
+    return not meta or meta.get("rc") == "ok"
+
+
+def messages():
+    """The agent's record of every reply but noop, secrets redacted."""
+    text = docker("exec", SIM, "cat", "/state/messages.jsonl", check=False)
+    return [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+
+
+def arrivals():
+    """Every config so far, oldest first: (when each came, the texts the agent kept)."""
+    came = [{k: m.get(k) for k in ("time", "cfgversion_before", "system_cfg_saved")}
+            for m in messages() if m.get("system_cfg_saved")]
+    names = sorted(docker("exec", SIM, "ls", "/state/cfg", check=False).split())
+    return came, {n: docker("exec", SIM, "cat", f"/state/cfg/{n}") for n in names if n.endswith(".txt")}
+
+
+def adopt_stack(folder, api, out):
+    """Question 1: adopt two units of each shape until the controller makes a stack; returns its MAC or None."""
+    for n, (ports, cages) in enumerate(SHAPES):
+        mac = f"02:4e:49:43:00:{3 + n:02x}"
+        log(f"--- 2 units of {ports} ports")
+        start_sim(folder, mac, 2, {**MODEL_48, "DEVICE_SFP_PORTS": str(cages)}, history=200)
+        attempt = {"ports_per_unit": ports, **adopt(api, mac)}
+        out["attempts"].append(attempt)
+        if attempt["adopted"]:
+            wait_for("a switch stack", lambda: formed(api.call(STACKING)), 120)
+            settle(api, mac, "")
+        attempt["device"] = record_of(api.device(mac))
+        attempt["v2_device"] = v2_record(api, mac)
+        attempt["switch_stacks"] = api.call(STACKING)
+        attempt["formed"] = attempt["adopted"] and formed(attempt["switch_stacks"])
+        if attempt["formed"]:
+            return mac
+        attempt["agent_log"] = docker("logs", SIM, check=False).splitlines()[-100:]
+        stop_sim(api, mac)
+    return None
+
+
+class Steps:
+    """One change at a time, each with the config it left behind. A step that fails is recorded, not raised."""
+
+    def __init__(self, api, mac, out, cfgs):
+        self.api, self.mac, self.out, self.cfgs = api, mac, out, cfgs
+        self.last = "00-adopted"
+        cfgs[self.last] = system_cfg()
+
+    def do(self, question, title, action):
+        name = f"{len(self.out['steps']) + 1:02d}-q{question}"
+        step = {"question": question, "title": title, "before": self.last, "after": name}
+        self.out["steps"].append(step)
+        log(f"question {question}: {title}")
+        before = system_cfg()
+        try:
+            step["request"], step["answer"] = action()
+            if accepted(step["answer"]):
+                settle(self.api, self.mac, before, 90)
+            device = self.api.device(self.mac) or {}
+            step["stored"] = device.get("port_overrides")
+            step["switch_stacks"] = self.api.call(STACKING)
+        except Exception as exc:
+            step["error"] = f"{type(exc).__name__}: {exc}"
+            log(f"step failed: {step['error']}")
+        self.cfgs[name], self.last = system_cfg(), name
+
+    def ports(self, question, title, changed, drop=()):
+        def action():
+            request = {"call": "PUT /api/s/default/rest/device/<id>", "port_overrides_added": changed,
+                       "removed (unit_id, port_idx)": list(drop)}
+            return request, set_ports(self.api, self.api.device(self.mac), changed, drop)
+
+        self.do(question, title, action)
+
+    def lags(self, question, title, lag_groups):
+        def action():
+            stack = self.api.call(STACKING)[0]
+            body = {"_id": stack["_id"], "lag_groups": lag_groups}
+            path = f"{STACKING}/{stack['_id']}"
+            answer = self.api.call(path, body, method="PUT")
+            return {"call": f"PUT {STACKING}/<id>", "body": body}, answer
+
+        self.do(question, title, action)
+
+    def power_cycle(self):
+        def action():
+            def powered():
+                return [p["port_idx"] for p in (self.api.device(self.mac) or {}).get("port_table", [])
+                        if p.get("unit_id") == 2 and p.get("poe_good")]
+
+            ports = wait_for("a powered port on unit 2", powered, 90)
+            if not ports:
+                raise RuntimeError("no port of unit 2 reports a powered device")
+            body = {"cmd": "power-cycle", "mac": self.mac, "port_idx": ports[0], "unit_id": 2}
+            answer = self.api.call("/api/s/default/cmd/devmgr", body)
+
+            def arrived():
+                return [m["reply"] for m in messages() if m["reply"].get("cmd") == "power-cycle"]
+
+            self.out["commands"] = wait_for("the command to arrive", arrived, 90) or []
+            return {"call": "POST /api/s/default/cmd/devmgr", "body": body}, answer
+
+        self.do(8, "power-cycle a powered port of unit 2", action)
+
+
+def settings_steps(steps, networks):
+    """Questions 2 to 5, 7 and 8, against the formed stack."""
+    n30, n40, n50 = networks
+
+    def port(unit, idx, name=None, **fields):
+        return {**({} if unit is None else {"unit_id": unit}), "port_idx": idx,
+                "name": name or f"lab-u{unit}p{idx}", **fields}
+
+    def vlans(unit, idx, native, *excluded):
+        tagged = {"tagged_vlan_mgmt": "custom", "excluded_networkconf_ids": list(excluded)} if excluded \
+            else {"tagged_vlan_mgmt": "block_all"}
+        return port(unit, idx, forward="customize", native_networkconf_id=native, **tagged)
+
+    def lag(*members):
+        return [{"lag_idx": 1, "unit_lags": [{"unit_index": u, "ports": list(p)} for u, p in members]}]
+
+    def aggregate(unit, first):
+        return port(unit, first, op_mode="aggregate", aggregate_members=[first, first + 1])
+
+    def mirror(unit, idx, source, **fields):
+        return port(unit, idx, op_mode="mirror", mirror_port_idx=source, **fields)
+
+    steps.ports(7, "port 3 of unit 1 and port 3 of unit 2 in one list", [vlans(1, 3, n30), vlans(2, 3, n30)])
+    steps.ports(7, "an entry without unit_id, for a port no other entry names",
+                [port(None, 6, "lab-nounit6", forward="customize", native_networkconf_id=n30,
+                      tagged_vlan_mgmt="block_all")])
+    steps.ports(7, "an entry without unit_id beside both units' port 3",
+                [port(None, 3, "lab-nounit3", forward="customize", native_networkconf_id=n40,
+                      tagged_vlan_mgmt="block_all")])
+    steps.ports(5, "different networks on ports of the two units",
+                [vlans(1, 11, n30), vlans(2, 11, n50), vlans(1, 12, n40, n50), vlans(2, 12, n40, n30)],
+                drop=[(None, 3), (None, 6)])
+    steps.lags(2, "one LACP group of port 5 on each unit (the stack's lag_groups)", lag((1, [5]), (2, [5])))
+    steps.lags(2, "that group removed", [])
+    steps.ports(3, "ports 7 and 8 of unit 2 as a port override", [aggregate(2, 7)])
+    steps.ports(3, "that override removed", [], drop=[(2, 7)])
+    steps.lags(3, "ports 13 and 14 of unit 2 as the stack's lag_groups", lag((2, [13, 14])))
+    steps.lags(3, "that group removed", [])
+    steps.ports(4, "unit 2: port 10 mirrors port 9", [mirror(2, 10, 9)])
+    steps.ports(4, "that mirror removed", [], drop=[(2, 10)])
+    # The override names no unit for the source: mirror_unit_id is a guess, to see whether anything keeps it.
+    steps.ports(4, "port 16 of unit 2 mirrors port 15 of unit 1", [mirror(2, 16, 15, mirror_unit_id=1)])
+    steps.ports(4, "that mirror removed", [], drop=[(2, 16)])
+    steps.power_cycle()
+
+
+def run_settings(folder, api, networks):
+    """The stack-48 scenario; returns (what happened, the config texts)."""
+    out, cfgs = {"attempts": [], "steps": []}, {}
+    mac = adopt_stack(folder, api, out)
+    if not mac:
+        return out, cfgs
+    out["arrivals"], history = arrivals()
+    cfgs.update({f"arrived-{name[:-4]}": text for name, text in history.items()})
+    settings_steps(Steps(api, mac, out, cfgs), networks)
+    out["agent_log"] = docker("logs", SIM, check=False).splitlines()[-200:]
+    return out, cfgs
+
+
+def vlan_indexes(text):
+    """{unit: {index: VLAN id}} of a stack's system_cfg."""
+    out = {}
+    for unit, index, vlan in re.findall(r"^stack\.(\d+)\.switch\.vlan\.(\d+)\.id=(\d+)$", text, re.M):
+        out.setdefault(int(unit), {})[int(index)] = int(vlan)
+    return out
+
+
+def config_shape(text):
+    """What tells a config of a formed stack from one before it."""
+    lines = cfg_lines(text)
+    return {"lines": len(lines), "stack.status": next((l.split("=")[1] for l in lines
+                                                        if l.startswith("stack.status=")), None),
+            "switch.port. lines without stack.": sum(l.startswith("switch.port.") for l in lines),
+            "units": sorted({int(m.group(1)) for l in lines if (m := re.match(r"stack\.(\d+)\.", l))})}
+
+
+def report_settings(version, run, cfgs):
+    out = ["# Stack settings", "", f"Controller: UniFi Network {version}. Model: {MODEL_48['DEVICE_MODEL_DISPLAY']} "
+           f"(`{MODEL_48['DEVICE_MODEL']}`), 2 simulated units.", "", f"## 1. {QUESTIONS[1]}", ""]
+    for a in run["attempts"]:
+        device = a.get("device") or {}
+        out += [f"- {a['ports_per_unit']} ports a unit: {'stack formed' if a.get('formed') else 'no stack'}; adopted "
+                f"{a['adopted']}, adopt answer {json.dumps(a.get('adopt_answer'))}, ports stored (unit: ports) "
+                f"{units_of(device)}",
+                f"  - switch stacks: {json.dumps(a.get('switch_stacks'))[:1000]}"]
+    out.append("")
+    if not any(a.get("formed") for a in run["attempts"]):
+        return "\n".join(out + ["No stack formed: questions 2 to 8 are not determinable.", ""])
+    for q in range(2, 9):
+        out += [f"## {q}. {QUESTIONS[q]}", ""]
+        if q == 6:
+            out += [f"Configs received from adoption until the stack had settled ({len(run.get('arrivals', []))} "
+                    "saves):", ""]
+            out += [f"- {c['time']} {c['system_cfg_saved']} (cfgversion before: {c['cfgversion_before']})"
+                    for c in run.get("arrivals", [])]
+            out.append("")
+            for name in sorted(n for n in cfgs if n.startswith("arrived-")):
+                out.append(f"- {name}: {json.dumps(config_shape(cfgs[name]))}")
+                bare = [l for l in cfg_lines(cfgs[name]) if l.startswith("switch.port.")]
+                if bare:
+                    out += ["", *block(f"{name}: switch.port. lines without stack.", bare)]
+            out.append("")
+        for step in (s for s in run["steps"] if s["question"] == q):
+            before, after = cfgs.get(step["before"], ""), cfgs.get(step["after"], "")
+            result = f"not determinable: {step['error']}" if "error" in step else \
+                "accepted" if accepted(step.get("answer")) else "refused"
+            out += [f"### {step['title']}: {result}", "",
+                    f"- request: `{json.dumps(step.get('request'))}`",
+                    f"- answer: `{json.dumps(step.get('answer'))[:1500]}`",
+                    f"- stored port overrides: `{json.dumps(step.get('stored'))}`",
+                    f"- switch stacks: `{json.dumps(step.get('switch_stacks'))[:1500]}`", ""]
+            if q == 5:
+                out += [f"- VLAN index to id, by unit: `{json.dumps(vlan_indexes(after))}`", ""]
+                out += block("VLAN membership of ports 11 and 12",
+                             [l for l in cfg_lines(after) if re.search(r"\.vlan\.\d+\.port\.1[12]\.", l)])
+            out += block("system_cfg lines added", added(before, after))
+            out += block("system_cfg lines removed", removed(before, after))
+        if q == 8:
+            out += ["Commands as they reached the agent:", "",
+                    *[f"- `{json.dumps(c)}`" for c in run.get("commands", [])], ""]
+    return "\n".join(out)
+
+
 def scrub(folder, out_dir, runs, creds):
     """The collected data through tools/sanitize-replies.py into out_dir; returns the scrubbed copy of `runs`."""
     raw = os.path.join(folder, "raw")
@@ -476,6 +744,7 @@ def scrub(folder, out_dir, runs, creds):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True)
+    ap.add_argument("--scenario", choices=("stack", "stack-48"), default="stack")
     args = ap.parse_args()
     creds = Secrets()
     with tempfile.TemporaryDirectory() as folder:
@@ -483,13 +752,20 @@ def main():
         try:
             api, version = start_controller(folder, creds)
             make_admin(folder, api, creds)
-            network = api.call("/api/s/default/rest/networkconf",
-                               {"name": "lab-vlan30", "purpose": "vlan-only", "vlan_enabled": True, "vlan": 30,
-                                "enabled": True})
-            network_id = network["data"][0]["_id"]
-            control = run_switch(folder, api, "02:4e:49:43:00:01", 1, network_id)
-            stop_sim(api, "02:4e:49:43:00:01")
-            stack = run_switch(folder, api, "02:4e:49:43:00:02", 2, network_id)
+            def network(vlan):
+                made = api.call("/api/s/default/rest/networkconf",
+                                {"name": f"lab-vlan{vlan}", "purpose": "vlan-only", "vlan_enabled": True, "vlan": vlan,
+                                 "enabled": True})
+                return made["data"][0]["_id"]
+
+            network_id = network(30)
+            if args.scenario == "stack-48":
+                runs = {"stack48": run_settings(folder, api, (network_id, network(40), network(50)))}
+            else:
+                control = run_switch(folder, api, "02:4e:49:43:00:01", 1, network_id)
+                stop_sim(api, "02:4e:49:43:00:01")
+                runs = {"control": control,
+                        "stack": run_switch(folder, api, "02:4e:49:43:00:02", 2, network_id)}
         except Exception as exc:
             sys.exit(creds.hide(f"the test could not run: {type(exc).__name__}: {exc}"))
         finally:
@@ -497,9 +773,14 @@ def main():
                 docker("rm", "-f", "-v", name, check=False)
             docker("volume", "rm", "-f", VOLUME, check=False)
             docker("network", "rm", NETWORK, check=False)
-        clean = scrub(folder, args.out, {"control": control, "stack": stack}, creds)
-    code, line = verdict(*clean["control"], *clean["stack"])
-    text = report(version, clean, line, notes(clean["stack"][0]))
+        clean = scrub(folder, args.out, runs, creds)
+    if args.scenario == "stack-48":
+        run, cfgs = clean["stack48"]
+        code = 0 if any(a.get("formed") for a in run["attempts"]) else 1
+        text = report_settings(version, run, cfgs)
+    else:
+        code, line = verdict(*clean["control"], *clean["stack"])
+        text = report(version, clean, line, notes(clean["stack"][0]))
     with open(os.path.join(args.out, "report.md"), "w") as fh:
         fh.write(text)
     print(text)
