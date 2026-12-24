@@ -160,6 +160,17 @@ def flatten(system_cfg, sizes):
     return "\n".join(f"{k}={v}" for k, v in out.items()), aggregated, notes
 
 
+def left_sessions(lines, left, missing):
+    """The numbers of the SPAN sessions in `lines` that are left alone: those with a destination among the `left`
+    ports, and those naming a port of `missing`. Both sets hold IOS's long and short port names."""
+    out = set()
+    for line in lines:
+        words = line.split()
+        if missing & set(words) or (words[3] == "destination" and left & set(words)):
+            out.add(int(words[2]))
+    return frozenset(out)
+
+
 def parse_switch(text):
     """`show switch` -> {member: {"mac": "aa:bb:..", "present": bool}}, or None when nothing reads as its table
     (IOS refused the command). The layout is the one in Cisco's documentation; not proven on hardware."""
