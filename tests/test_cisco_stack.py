@@ -4,6 +4,7 @@ answers follow Cisco's documented layouts; every value is made up."""
 import json
 import logging
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -310,6 +311,112 @@ class ApplyTest(Base):
         for session, name in ((16, "GigabitEthernet1/0/16"), (N + 14, "GigabitEthernet2/0/14"),
                               (65, "GigabitEthernet2/0/20")):   # 66 is unit 2 port 14's own
             self.assertIn(f"monitor session {session} destination interface {name}", cmds)
+
+
+def session(number, destination, source="Gi2/0/9"):
+    """A SPAN session as the running config shows it."""
+    return (f"monitor session {number} source interface {source}\n"
+            f"monitor session {number} destination interface {destination}\n")
+
+
+MIRROR = {"opmode": "mirror", "mirror_port": "9"}
+LAG = {"opmode": "aggregate", "lag": "1"}
+
+
+class KeptSessionTest(Base):
+    def monitor(self, cmds):
+        return [l for l in cmds if "monitor session" in l]
+
+    def built(self, cmds, number, destination):
+        self.assertIn(f"monitor session {number} destination interface {destination}", cmds)
+
+    def untouched(self, cmds, number):
+        self.assertFalse([l for l in cmds if re.search(rf"monitor session {number}\b", l)], cmds)
+
+    def echo(self, extra=""):
+        """The running config after the last push: what was recorded, and `extra`."""
+        lines = []
+        for key, block_lines in self.b._applied().items():
+            if key in ("monitor", "late"):
+                continue
+            if cisco.drift.is_interface(key):
+                lines += [f"interface {key}"] + [f" {l}" for l in block_lines] + ["!"]
+            else:
+                lines += block_lines
+        return "\n".join(lines) + "\n" + extra
+
+    def test_a_mirror_does_not_take_the_number_of_a_kept_session(self):
+        # (the kept session, its destination, the port the controller aggregates, the new destination, its number)
+        for number, kept, port, new, want in ((66, "Gi2/0/20", (2, 20), (2, 21), 65),
+                                              (66, "Gi2/0/14", (2, 14), (2, 21), 65),
+                                              (1, "Gi2/0/5", (2, 5), (1, 1), 66)):
+            with self.subTest(kept=kept):
+                self.b = self.backend()
+                self.answers["show running-config"] = session(number, kept)
+                cmds = self.apply(config({port: LAG, new: MIRROR}))
+                self.untouched(cmds, number)
+                self.built(cmds, want, f"GigabitEthernet{new[0]}/0/{new[1]}")
+
+    def test_a_missing_members_session_keeps_its_number(self):
+        self.answers["show switch"] = switch()
+        self.apply(config())
+        self.answers["show switch"] = switch("Removed")
+        self.answers["show running-config"] = session(1, "Gi2/0/5")
+        cmds = self.apply(config({(1, 1): MIRROR}))
+        self.untouched(cmds, 1)
+        self.built(cmds, 66, G1)
+
+    def test_settled_once_the_other_number_is_built(self):
+        text = config({(2, 5): LAG, (1, 1): MIRROR})
+        kept = session(1, "Gi2/0/5")
+        self.answers["show running-config"] = kept
+        self.built(self.apply(text), 66, G1)
+        self.answers["show running-config"] = self.echo(kept + session(66, "Gi1/0/1", "Gi1/0/9"))
+        self.assertEqual(self.apply(text), [])
+        self.b.verify()
+        self.assertEqual(self.pushed, [])
+
+    def test_no_number_left(self):
+        self.apply(config())
+        self.answers["show switch"] = switch("Removed")
+        self.answers["show running-config"] = "".join(session(n, "Gi2/0/5") for n in range(1, 67))
+        logging.disable(logging.NOTSET)
+        with self.assertLogs(level="INFO") as logs:
+            cmds = self.apply(config({(1, 1): MIRROR}))
+        self.assertEqual(self.monitor(cmds), [])
+        self.assertIn("port 1: no SPAN session number left; mirror not translated", "\n".join(logs.output))
+
+    def test_a_kept_session_the_agent_made_is_removed_once_unwanted(self):
+        self.apply(config({(2, 5): MIRROR}))
+        self.answers["show running-config"] = session(N + 5, "Gi2/0/5")
+        for _ in range(2):
+            self.assertEqual(self.monitor(self.apply(config({(2, 5): LAG}))), [])
+            self.assertEqual(len(self.b._applied()["monitor"]), 2)
+        self.assertIn(f"no monitor session {N + 5}", self.apply(config()))
+        self.assertEqual(self.b._applied()["monitor"], [])
+
+    def test_a_kept_session_made_by_hand_stays(self):
+        self.answers["show running-config"] = session(N + 5, "Gi2/0/5")
+        self.apply(config({(2, 5): LAG}))
+        self.assertEqual(self.b._applied()["monitor"], [])
+        self.assertEqual(self.monitor(self.apply(config())), [])
+
+    def test_a_mirror_dropped_while_its_member_is_missing_goes_when_it_returns(self):
+        shown = session(N + 5, "Gi2/0/5")
+        for while_missing in (shown, ""):   # IOS may or may not show the absent member's session
+            with self.subTest(shown=bool(while_missing)):
+                self.answers["show switch"], self.answers["show running-config"] = switch(), ""
+                self.b = self.backend()
+                self.apply(config({(2, 5): MIRROR}))
+                self.answers["show switch"] = switch("Removed")
+                self.answers["show running-config"] = while_missing
+                self.assertEqual(self.monitor(self.apply(config())), [])
+                self.answers["show switch"], self.b._stp_t = switch(), 0
+                self.answers["show running-config"] = shown
+                self.b.table()
+                self.pushed.clear()
+                self.b.tick()
+                self.assertIn(f"no monitor session {N + 5}", self.pushed[-1])
 
 
 class GuardTest(Base):

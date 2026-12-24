@@ -39,12 +39,13 @@ def lags(ports):
     return out
 
 
-def plan(ports, port_names, stack=False):
+def plan(ports, port_names, stack=False, kept=frozenset()):
     """What to configure: members {port idx: lag id}, masters {lag id: port idx}, span {session: [lines]}, notes.
     The lowest member is the master: UniFi keeps the aggregation's VLAN and name settings on it, and the channel
     carries that configuration. A mirror's session number is its destination's UniFi port number, so a session
     keeps its number while others come and go. A stack's ports run past IOS's session numbers: there a destination
-    above MAX_SESSION takes the highest number no mirror destination has."""
+    above MAX_SESSION takes the highest number no mirror destination has. So does one whose number is in `kept`, the
+    sessions a stack leaves as the switch has them, and no destination takes one of those."""
     members, masters, span, notes = {}, {}, {}, []
     for lag, idxs in lags(ports).items():
         if not 1 <= lag <= MAX_CHANNEL:
@@ -53,7 +54,7 @@ def plan(ports, port_names, stack=False):
         masters[lag] = idxs[0]
         members.update({i: lag for i in idxs})
     taken = {dst for dst, p in ports.items() if p.get("opmode") == "mirror"}
-    spare = (n for n in range(MAX_SESSION, 0, -1) if n not in taken)
+    spare = (n for n in range(MAX_SESSION, 0, -1) if n not in taken and n not in kept)
     for dst, p in sorted(ports.items()):
         if p.get("opmode") != "mirror":
             continue
@@ -61,7 +62,7 @@ def plan(ports, port_names, stack=False):
         if not 1 <= src <= len(port_names) or src == dst or (dst > MAX_SESSION and not stack):
             notes.append(f"port {dst}: mirror of port {p.get('mirror_port')!r} is not possible here; not translated")
             continue
-        session = dst if dst <= MAX_SESSION else next(spare, None)
+        session = dst if dst <= MAX_SESSION and dst not in kept else next(spare, None)
         if session is None:
             notes.append(f"port {dst}: no SPAN session number left; mirror not translated")
             continue

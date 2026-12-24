@@ -930,8 +930,13 @@ every unit, and only then expect changes to reach the switch.
 - VLANs are matched across units by VLAN id.
 - Device-wide settings (spanning tree, DHCP snooping, jumbo frames and the rest) and a VLAN's own settings are taken
   from unit 1; a unit that differs is logged.
-- Mirroring stays inside a unit: the source is a port of the destination's unit. IOS numbers SPAN sessions 1-66, so a
-  destination above port 66 of the stack takes the highest number no other destination has.
+- Mirroring stays inside a unit: the source is a port of the destination's unit. IOS numbers SPAN sessions 1-66. A
+  mirror's number is its destination's port number through the stack. A destination above port 66, or one whose number
+  belongs to a session the agent is leaving alone, takes the highest number that no other destination and no such
+  session has; if none is left, the mirror is refused and logged.
+- The agent leaves a SPAN session alone while its destination is a left-alone port (below), or it names a port of a
+  missing member: no mirror takes its number. One the agent made stays in the applied record, and is removed at a
+  later apply once it is no longer left alone and no mirror wants it. One made by hand is not recorded.
 - A port for which the controller sends no `poe` line keeps its PoE as it is.
 
 **Aggregation is not translated yet**, within a unit or across units, and the stack does not claim `lacp`. A port

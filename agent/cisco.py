@@ -227,7 +227,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     `keep_open` (the management addresses of a switch managed in band), `hand_svis` and `hand_routing` (an SVI or
     `ip routing` the agent did not make) come from the running config (cisco_mgmt.py). `poe` names the ports whose
     PoE the controller sets (CISCO_POE_PORTS, cisco_poe.py). cfg["left"] (a stack only) holds the ports that are left
-    as the switch has them, with no block and no line of their own; cfg["missing"] those of an absent stack member.
+    as the switch has them, with no block and no line of their own; cfg["missing"] those of an absent stack member;
+    cfg["kept"] the numbers of the SPAN sessions left as they are, which no mirror takes.
     Returns (blocks, notes); commands() turns two of these into the IOS commands between them."""
     out, notes = {}, list(cfg.get("notes", []))
     claimed = (lambda name: True) if features is None else features.__contains__
@@ -247,7 +248,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
             # Snooping without the trust line on the uplink would drop every DHCP offer.
             cfg = dict(cfg, site=dict(cfg["site"], dhcp_snoop=None))
             notes.append("DHCP snooping left as the switch has it: the uplink port is left alone")
-    member_of, masters, span, lag_notes = lagmirror.plan(wanted, port_names, stack="left" in cfg)
+    member_of, masters, span, lag_notes = lagmirror.plan(wanted, port_names, stack="left" in cfg,
+                                                    kept=cfg.get("kept", frozenset()))
     notes += lag_notes
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     if softmax:   # qos_softmax(): None leaves the switch's buffer setting alone
@@ -425,6 +427,16 @@ def commands(desired, applied):
     return cmds + span_on
 
 
+def _sessions(lines):
+    """{number: its lines} of the SPAN session lines among `lines`."""
+    out = {}
+    for line in lines:
+        m = lagmirror.SESSION_RE.match(line)
+        if m:
+            out.setdefault(int(m.group(1)), []).append(line)
+    return out
+
+
 def split_late(cmds, late):
     """(lines before the late block, the late block, lines after it) of a command list from commands()."""
     n = len(late)
@@ -515,6 +527,8 @@ class CiscoBackend(Stacked, Backend):
         self._unit_macs = self._load_unit_macs() if self.stack else {}
         self._present, self._channeled, self._left_used = None, frozenset(), frozenset()
         self._left = frozenset()   # every port the last render left alone, aggregated ones too
+        self._sessions, self._kept_used = {}, frozenset()   # the switch's SPAN lines; the numbers the last render kept
+        self._notes = []   # the last render's
         self._poe, self._poe_available, self._poe_failed = {}, {}, False   # the last `show power inline`
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.require_uplink = os.environ.get("CISCO_REQUIRE_UPLINK", "1") == "1"
@@ -833,6 +847,19 @@ class CiscoBackend(Stacked, Backend):
                      "a stack)", ", ".join(self.ports[i - 1] for i in sorted(channeled)))
         self._channeled = channeled
 
+    def _left_sessions(self, lines):
+        """The numbers of the SPAN sessions in `lines` that a stack leaves alone (cisco_stack.left_sessions)."""
+        left = {self.ports[i - 1] for i in self._left}
+        missing = self.missing_names()
+        return cisco_stack.left_sessions(lines, left | {multicast.short_name(n) for n in left},
+                                         missing | {multicast.short_name(n) for n in missing})
+
+    def _kept_sessions(self):
+        """The numbers of the sessions being left alone: the switch's, and the applied record's for one the switch
+        does not show (an absent member's)."""
+        sessions = {**_sessions(self._applied().get("monitor", [])), **self._sessions}
+        return self._left_sessions([l for lines in sessions.values() for l in lines])
+
     def _untouched(self, base):
         """`base` without what commands() would remove of a stack's left-alone ports: port-channels, their and the
         ports' multicast router lines, mirror sessions onto them, and those of an absent member."""
@@ -842,12 +869,8 @@ class CiscoBackend(Stacked, Backend):
             base["mrouter"] = [l for l in base["mrouter"]
                                if l.split()[-1] not in skip and not l.split()[-1].startswith("Po")]
         if "monitor" in base:
-            gone = {multicast.short_name(n) for n in self.missing_names()} | self.missing_names()
-            left = {self.ports[i - 1] for i in self._left}
-            left |= {multicast.short_name(n) for n in left}
-            drop = {l.split()[2] for l in base["monitor"]
-                    if gone & set(l.split()) or (l.split()[3] == "destination" and l.split()[-1] in left)}
-            base["monitor"] = [l for l in base["monitor"] if l.split()[2] not in drop]
+            drop = self._left_sessions(base["monitor"])
+            base["monitor"] = [l for l in base["monitor"] if int(l.split()[2]) not in drop]
         return base
 
     def _parse(self, system_cfg):
@@ -994,8 +1017,10 @@ class CiscoBackend(Stacked, Backend):
             cfg["left"] |= self._left_used
             cfg["missing"] = self._missing_ports()
             self._left = cfg["left"]
-        return render(cfg, self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
-                      self.radius, features, keep_open, *self._hand, poe=self.poe)
+            cfg["kept"] = self._kept_used = self._kept_sessions()
+        out, self._notes = render(cfg, self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
+                                  self.radius, features, keep_open, *self._hand, poe=self.poe)
+        return out, self._notes
 
     def _own_macs(self):
         """The MAC addresses of the switch's own interfaces (ports, VLAN interfaces, management), as IOS writes them;
@@ -1056,6 +1081,7 @@ class CiscoBackend(Stacked, Backend):
         running, vlans, keepalive = outputs[:3]
         self._observe(running)
         if self.stack:
+            self._sessions = _sessions(drift.parse_running(running)[0])
             self._observe_members(outputs[3])
             self._observe_channels(running)
         return edgeport.annotate_running(running, keepalive), vlans
@@ -1086,9 +1112,14 @@ class CiscoBackend(Stacked, Backend):
             log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
         if running is not None and self.stack and self._present is None:
             return None   # which members are there is unknown: nothing is written
-        stale = self.stack and self._channeled | self._missing_ports() != self._left_used
+        stale = self.stack and (self._channeled | self._missing_ports() != self._left_used
+                                or self._kept_sessions() != self._kept_used)
         if running is not None and (self._rendered_mgmt is None or stale) and self._cfg:
-            desired = self._render(self._cfg)[0]   # rendered before the switch could be read: now it is known
+            logged = self._notes
+            desired, notes = self._render(self._cfg)   # rendered before the switch could be read: now it is known
+            for n in notes:
+                if n not in logged:
+                    log.info("translator: %s", n)
         if running is not None:
             desired, notes = self._settle_poe(desired, running, self._applied() if record is None else record)
             for n in notes:
@@ -1210,6 +1241,10 @@ class CiscoBackend(Stacked, Backend):
         if self.stack:   # the blocks of left-alone ports and channels are still the agent's own
             record.update({k: v for k, v in old.items()
                            if (k in self.ports or lagmirror.is_channel(k)) and k not in record})
+            # So are the sessions it made that are left alone, to be removed once they are not.
+            kept = self._kept_sessions() - _sessions(record.get("monitor", [])).keys()
+            record["monitor"] = record.get("monitor", []) + [
+                l for n, lines in _sessions(old.get("monitor", [])).items() if n in kept for l in lines]
         for feature, keys in self.RECORD_KEYS.items():
             if feature in self.features:
                 continue
