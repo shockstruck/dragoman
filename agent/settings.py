@@ -233,8 +233,9 @@ SPEC = [
             "reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware).", empty_ok=True),
     Setting("CISCO_POE_PORTS", None, "cisco", None,
             "The ports of `CISCO_PORTS` that supply PoE, e.g. `Gi1/0/1-36,Te1/0/37-48`: the controller then turns "
-            "their power on and off, power-cycles them and shows what they draw. Unset: no PoE is reported and no "
-            "`power inline` line is written (`docs/cisco.md`, \"PoE\"; not proven on hardware).", empty_ok=True),
+            "their power on and off, power-cycles them and shows the watts IOS allocates to them. Unset: no PoE is "
+            "reported and no `power inline` line is written (`docs/cisco.md`, \"PoE\"; not proven on hardware).",
+            empty_ok=True),
     Setting("CISCO_APPLY", "0", "cisco", flag,
             "`1` applies the translated config; `0` only logs the commands it would send."),
     Setting("CISCO_SAVE", "0", "cisco", flag,
