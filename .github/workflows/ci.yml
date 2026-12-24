@@ -3,6 +3,7 @@
 # advisory published later still fails a run; the image for linux/amd64 and linux/arm64. Only a tag
 # v<major>.<minor>.<patch> publishes it, to this repository's GitHub container registry, and attaches the on-switch
 # binaries to that tag's release. Actions are pinned by commit, with their release in a comment.
+# It can also be started by hand (workflow_dispatch), which publishes nothing.
 name: ci
 
 on:
@@ -10,6 +11,7 @@ on:
     branches: ["**"]
     tags: ["v*.*.*"]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "17 9 * * 1"   # Mondays 09:17 UTC
 
