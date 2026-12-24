@@ -112,6 +112,13 @@ def dispatch(target, reply):
         if port is None:
             log.info("cmd %s: no port in the command; ignored", cmd)
             return
+        # A stack (the simulated switch's experiment) also takes the command's unit_id.
+        stack_port = getattr(target, "stack_port", None)
+        if stack_port:
+            port = stack_port(port, reply.get("unit_id"))
+            if port is None:
+                log.info("cmd %s: no such port in the stack; ignored", cmd)
+                return
         args = (port,) + extra
     elif takes == "mac":
         if not isinstance(reply.get("mac"), str):

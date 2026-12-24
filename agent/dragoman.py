@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import sys
@@ -35,6 +36,7 @@ if __name__ == "__main__":
     settings.check_or_exit()
 
 from backend import Backend, poe_fields
+import capabilities
 import cisco_lagmirror as lagmirror
 import identity
 import inform
@@ -70,6 +72,9 @@ POE_CAPS = int(os.environ.get("DEVICE_POE_CAPS", "35"))
 POE_BUDGET = int(os.environ.get("DEVICE_POE_BUDGET", "400"))
 POE_CYCLE = float(os.environ.get("DEVICE_POE_CYCLE", "5"))
 CLIENTS = int(os.environ.get("DEVICE_CLIENTS", "0"))   # made-up clients (02:00:00:...) on the simulated ports
+# Experiment (docs/protocol.md, "Stacking"): 2-4 makes the simulated switch a stack of that many units, each with the
+# port layout above. 1 is an ordinary switch.
+STACK_UNITS = int(os.environ.get("DEVICE_STACK_UNITS", "1"))
 # What the simulated switch claims (capabilities.FEATURES): by default what the Catalyst backend honours, so the
 # controller sends the lab the same settings it sends a Catalyst. It configures nothing either way.
 SIM_FEATURES = [f for f in os.environ.get("DEVICE_FEATURES", ",".join(
@@ -136,11 +141,26 @@ def kv(text):
     return out
 
 
+def stack_settings(cfg_kv, units):
+    """{unit_id: {key: value}} from a parsed system_cfg: `stack.N.` keys are unit N's, without the prefix. Keys
+    without one are taken as unit 1's (assumed), which its `stack.1.` keys override."""
+    out = {unit: {} for unit in range(1, units + 1)}
+    out[1].update({k: v for k, v in cfg_kv.items() if not k.startswith("stack.")})
+    for key, value in cfg_kv.items():
+        m = re.fullmatch(r"stack\.(\d+)\.(.+)", key)
+        if m and int(m.group(1)) in out:
+            out[int(m.group(1))][m.group(2)] = value
+    return out
+
+
 class Ports(Backend):
     """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow, and PoE on
     the copper ports with made-up powered devices (backend.py has the contract; cisco.CiscoBackend is the
     real-hardware one, DEVICE_BACKEND=cisco). It configures nothing but its PoE, whose effects it reports: a port
-    whose powered device loses power goes down."""
+    whose powered device loses power goes down.
+
+    With DEVICE_STACK_UNITS above 1 its ports are numbered through the whole stack here (unit 2's first port follows
+    unit 1's last); stack_inform() turns them into unit_id and port_idx."""
 
     features = frozenset(SIM_FEATURES)
     # Counts are sent only for claimed features (capabilities.LIMITS); the layer 3 and ACL ones are a USW Pro
@@ -151,59 +171,117 @@ class Ports(Backend):
 
     def apply(self, system_cfg):
         # No hardware to configure, but aggregation is reported back as a real switch does, and PoE is honoured.
+        if self.stack_units > 1:
+            system_cfg = self._stack_cfg(system_cfg)
         self.lags = lagmirror.lags(lagmirror.ports_from_text(system_cfg))
         return self.apply_poe(kv(system_cfg))
 
+    def _stack_cfg(self, system_cfg):
+        """A stack's system_cfg as one unit's would read, port numbers running through the stack."""
+        cfg = kv(system_cfg)
+        units = stack_settings(cfg, self.stack_units)
+        for unit, settings in units.items():
+            if any(k.startswith(f"stack.{unit}.") for k in cfg):
+                # Only port and stacking settings: a unit's other keys may be anything a switch's config holds.
+                shown = "\n".join(f"{k}={v}" for k, v in settings.items()
+                                  if k.startswith(("switch.port.", "switch.stacking.")))
+                log.info("stack unit %d: %d settings; %s", unit, len(settings),
+                         redact_text(shown).replace("\n", ", ") or "none for its ports")
+        flat = []
+        for unit, settings in units.items():
+            for key, value in settings.items():
+                m = re.fullmatch(r"switch\.port\.(\d+)\.(.+)", key)
+                if m and 1 <= int(m.group(1)) <= NUM_PORTS:
+                    flat.append(f"switch.port.{(unit - 1) * NUM_PORTS + int(m.group(1))}.{m.group(2)}={value}")
+        return "\n".join(flat)
+
+    def place(self, port):
+        """(unit_id, port_idx) of a port numbered through the stack."""
+        unit, idx = divmod(port - 1, NUM_PORTS)
+        return unit + 1, idx + 1
+
+    def _name(self, port):
+        return "%d/%d" % self.place(port) if self.stack_units > 1 else str(port)
+
+    def stack_port(self, port, unit_id):
+        """A command's port and optional unit_id (absent: unit 1, assumed) as a port number through the stack, or
+        None when the stack has no such port. An ordinary switch ignores unit_id."""
+        if self.stack_units == 1:
+            return port
+        try:
+            unit = 1 if unit_id is None else int(unit_id)
+        except (TypeError, ValueError):
+            return None
+        if not (1 <= unit <= self.stack_units and 1 <= port <= NUM_PORTS):
+            return None
+        return (unit - 1) * NUM_PORTS + port
+
+    def capabilities(self):
+        fields = super().capabilities()
+        return capabilities.stack_claim(fields) if self.stack_units > 1 else fields
+
     def __init__(self):
         rnd = random.Random(MAC)
-        self.up = {i for i in range(1, COPPER_PORTS + 1) if rnd.random() < 0.4} | {NUM_PORTS}
+        self.stack_units = STACK_UNITS
+        if self.stack_units > 1:
+            self.limits = {**self.limits, "max_aggregate_sessions":
+                           min(NUM_PORTS // 2 * self.stack_units, capabilities.STACK_MAX_AGGREGATES)}
+        ports = range(1, NUM_PORTS * self.stack_units + 1)
+        copper_ports = [i for i in ports if self.place(i)[1] <= COPPER_PORTS]
+        self.up = {i for i in copper_ports if rnd.random() < 0.4} | {NUM_PORTS}
         # Powered devices: half the connected copper ports, each with a class and a steady draw in watts.
         self.pd = {i: (rnd.choice((3, 4)), rnd.uniform(4, 12)) for i in sorted(self.up)
-                   if i <= POE_PORTS and rnd.random() < 0.5}
-        self.poe_mode = {i: "auto" for i in range(1, POE_PORTS + 1)}
+                   if self.place(i)[1] <= POE_PORTS and rnd.random() < 0.5}
+        self.poe_mode = {i: "auto" for i in ports if self.place(i)[1] <= POE_PORTS}
         self.cycling = {}   # port -> when its power comes back after a power-cycle
-        self.rate = {i: rnd.randint(2_000, 4_000_000) for i in range(1, NUM_PORTS + 1)}
+        self.rate = {i: rnd.randint(2_000, 4_000_000) for i in ports}
         self.counters = {i: [0, 0, 0, 0] for i in self.rate}  # rx_bytes, tx_bytes, rx_packets, tx_packets
         self.last = time.time()
         self.lags = {}
         # DEVICE_CLIENTS made-up client MACs, spread over the connected copper ports (learn times: mactimes.py).
-        copper = sorted(p for p in self.up if p <= COPPER_PORTS) or [1]
+        copper = sorted(p for p in self.up if self.place(p)[1] <= COPPER_PORTS) or [1]
         self.clients = {}
         for n in range(CLIENTS):
             self.clients.setdefault(copper[n % len(copper)], []).append(f"02:00:00:{n >> 8 & 0xff:02x}:{n & 0xff:02x}:01")
 
     # --- PoE (backend.Backend's hooks) ---
     def poe_ports(self):
-        return {i: POE_CAPS for i in range(1, POE_PORTS + 1)}
+        return {i: POE_CAPS for i in self.poe_mode}
+
+    def unit_poe_budget(self):
+        return POE_BUDGET if POE_PORTS else 0
 
     def poe_budget(self):
-        return POE_BUDGET if POE_PORTS else 0
+        return self.unit_poe_budget() * self.stack_units
 
     def set_poe_mode(self, port, mode):
         if self.poe_mode.get(port) != mode:
-            log.info("PoE port %d: %s -> %s", port, self.poe_mode.get(port), mode)
+            log.info("PoE port %s: %s -> %s", self._name(port), self.poe_mode.get(port), mode)
         self.poe_mode[port] = mode
         return True
 
     def power_cycle(self, port):
         if port not in self.poe_mode:
-            log.info("power-cycle port %d: not a PoE port", port)
+            log.info("power-cycle port %s: not a PoE port", self._name(port))
             return
         if self.poe_mode[port] == "off":
-            log.info("power-cycle port %d: PoE is off there; nothing to cycle", port)
+            log.info("power-cycle port %s: PoE is off there; nothing to cycle", self._name(port))
             return
-        log.info("power-cycle port %d: power off for %g s", port, POE_CYCLE)
+        log.info("power-cycle port %s: power off for %g s", self._name(port), POE_CYCLE)
         self.cycling[port] = time.time() + POE_CYCLE
 
     def _powered(self):
         """{port: watts} for the powered devices that get power now: mode on, not in a power cycle, and within the
-        budget by their steady draw, lower port numbers first (as a real switch's default priority)."""
+        budget by their steady draw, lower port numbers first (as a real switch's default priority). Each unit of a
+        stack has its own budget."""
         now = time.time()
-        out, left = {}, self.poe_budget()
+        out, left = {}, {}
         for port, (_, watts) in sorted(self.pd.items()):
-            if self.poe_mode.get(port, "off") == "off" or self.cycling.get(port, 0) > now or watts > left:
+            unit = self.place(port)[0]
+            spare = left.get(unit, self.unit_poe_budget())
+            if self.poe_mode.get(port, "off") == "off" or self.cycling.get(port, 0) > now or watts > spare:
                 continue
-            out[port], left = watts, left - watts
+            out[port], left[unit] = watts, spare - watts
         return out
 
     def system(self):
@@ -238,8 +316,8 @@ class Ports(Backend):
     def table(self):
         rows = []
         link = self._link(self._powered())
-        for i in range(1, NUM_PORTS + 1):
-            sfp = i > COPPER_PORTS
+        for i in self.rate:
+            sfp = self.place(i)[1] > COPPER_PORTS
             up = i in link
             rx_b, tx_b, rx_p, tx_p = self.counters[i]
             row = {
@@ -290,6 +368,27 @@ def with_environment(body, env):
     return body
 
 
+def stack_inform(body, ports):
+    """Turn a simulated stack's inform into UniFi's stack format: one inform, a stack_table row per unit, and every
+    port row's unit_id with port_idx from 1 on each unit (docs/protocol.md, "Stacking": an experiment)."""
+    table = []
+    for unit in range(1, ports.stack_units + 1):
+        used = sum(float(r.get("poe_power") or 0) for r in body["port_table"] if ports.place(r["port_idx"])[0] == unit)
+        mac = f"02:53:{MAC[9:]}:{unit:02x}"   # made up, locally administered
+        entry = {"unit_id": unit, "role": {1: "controller", 2: "backup"}.get(unit, "member"), "mac": mac,
+                 "serial": mac.replace(":", "").upper(), "version": body["version"],
+                 "total_max_power": ports.unit_poe_budget()}
+        if used:
+            entry["poe_power_used"] = f"{used:.2f}"
+        table.append(entry)
+    for row in body["port_table"]:
+        row["unit_id"], row["port_idx"] = ports.place(row["port_idx"])
+        if "aggregated_by" in row:
+            row["aggregated_by"] = ports.place(row["aggregated_by"])[1]
+    body.update(stack_unit=1, stack_table=table, stack_neighbor_table=[])
+    return body
+
+
 def payload(state, ports, ip):
     now = time.time()
     table = RATES.apply(LEARN.apply(ports.table(), now), now, stale=getattr(ports, "table_stale", False))
@@ -309,7 +408,7 @@ def payload(state, ports, ip):
     caps = caps_fields(ports)
     if "switch_caps" in caps:   # a real switch names what it cannot do, with a 0
         caps["switch_caps"] = {**dict.fromkeys(identity.NO_LIMITS, 0), **caps["switch_caps"]}
-    return with_environment({
+    body = with_environment({
         "mac": MAC, "serial": serial, "model": MODEL, "model_display": MODEL_DISPLAY,
         "version": DEVICE.version(state),
         # The controller refuses a hostname in inform_url ("invalid inform_ip", HTTP 400): report an IP literal.
@@ -338,6 +437,7 @@ def payload(state, ports, ip):
         **({"sys_stats": stats} if stats else {}), "system-stats": percent,
         **caps,
     }, ports.environment())
+    return stack_inform(body, ports) if getattr(ports, "stack_units", 1) in range(2, 5) else body
 
 
 def caps_fields(ports):

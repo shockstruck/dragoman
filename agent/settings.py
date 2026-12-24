@@ -243,6 +243,9 @@ SPEC = [
             "Their `poe_caps` bits (35: 802.3af, at and bt type 3; add 4 for passive 24 V, 8 for passthrough)."),
     Setting("DEVICE_POE_BUDGET", "400", "sim", integer(0, 10000), "The PoE budget in watts."),
     Setting("DEVICE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
+    Setting("DEVICE_STACK_UNITS", "1", "sim", integer(1, 4),
+            "Experimental: `2`-`4` makes it report a stack of that many units, each with the port and PoE settings above "
+            "(`docs/protocol.md`, \"Stacking\"; no controller has accepted it yet)."),
     # Catalyst backend
     Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
     Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),
