@@ -442,6 +442,48 @@ powered devices on half its connected ports, a steady draw each, power given to 
 while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
 link down.
 
+## Stacking (an experiment no controller has accepted yet)
+
+`DEVICE_STACK_UNITS=2` to `4` makes the simulated switch report a stack of that many units. No other backend does, and
+with the default, 1, the inform is that of an ordinary switch. No controller has been shown this format. It comes from
+a static reading of UniFi switch firmware 7.4.119, which shows what a switch can send or accept, not what a controller
+does with it. "Observed" below means that reading found it; "assumed" means the agent chose it.
+
+One inform covers the whole stack:
+
+| Field | What the agent sends | Basis |
+|---|---|---|
+| `switch_caps.feature_caps` bit 134217728 | set | bit observed |
+| `switch_caps.stack_caps` | 139042888 | value observed and copied; what its bits mean is **not understood** |
+| `switch_caps.max_stack_unit` | 4 | value observed |
+| where in the inform those two sit | `switch_caps` | assumed |
+| `switch_caps.max_aggregate_sessions` | half a unit's ports times the units, at most 32 | observed |
+| `stack_unit` | 1, the `unit_id` of the unit that informs | name observed; meaning and value assumed |
+| `stack_table` | one row per unit | observed |
+| `stack_table[].unit_id` | 1 upwards | name observed; numbering assumed |
+| `stack_table[].role` | `controller` (unit 1), `backup` (unit 2), `member` | values observed; which unit gets which assumed |
+| `stack_table[].mac` | made up, locally administered, none the same as the device's `mac` | name observed; values assumed |
+| `stack_table[].serial`, `.version`, `.total_max_power`, `.poe_power_used` | the unit's own; `poe_power_used` left out when 0 | observed as per-unit values |
+| `stack_neighbor_table` | empty | name observed; its rows are not known, so none are sent |
+| top-level `total_max_power`, `poe_power_used` | the sum over the units | assumed |
+| `port_table[].unit_id` | on every row | observed |
+| `port_table[].port_idx` | from 1 on each unit | assumed (inferred from the firmware) |
+| `port_table[].is_uplink` | unit 1's last port only | assumed |
+| `port_table[].aggregated_by` | the master's `port_idx`, without its unit | assumed |
+
+The firmware also has a per-unit `psu_table` and marks stack ports `is_stack_link`. The agent sends neither: the rows of
+the first are not known, and no port of the simulated switch is a stack link.
+
+What it takes from the controller:
+
+| Input | What the agent does | Basis |
+|---|---|---|
+| `system_cfg` `stack.N.<key>` | unit N's `<key>`; its port and stacking settings are logged, PoE and aggregation applied | prefix observed; `stack.N.switch.port.P.*` assumed |
+| `system_cfg` keys without `stack.` | unit 1's, overridden by `stack.1.` | assumed |
+| `cmd` with `unit_id` | the port of that unit; a unit or port the stack lacks is ignored | `unit_id` observed for `power-cycle`; assumed for other port commands |
+| `cmd` without `unit_id` | unit 1 | assumed |
+| restart, locate | the whole stack, whatever `unit_id` says | observed default `all`; a single unit is not imitated |
+
 ## Device SSH
 
 A real device takes the factory login `ubnt` / `ubnt` until it is adopted. The site's device credentials then
