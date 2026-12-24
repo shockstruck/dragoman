@@ -4,6 +4,8 @@ name: lab-stack
 
 on:
   workflow_dispatch:
+  push:
+    branches: [agent/platform-gitops-junior/f4c390cd5e32]
 
 permissions:
   contents: read
