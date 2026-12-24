@@ -6,8 +6,6 @@
 Needs Docker, the agent image `dragoman:lab` (docker build -t dragoman:lab agent/) and requirements-dev.txt. It
 starts a throwaway controller with its MongoDB, adopts the simulated switch as a stackable model, first as one
 unit (the control) and then as two, changes a port on each unit and records what the controller stored and sent.
-A third run repeats the two units with unit 1's MAC the device's own (tools/lab-stack-master.py); the verdict is
-about the second, the agent as it is.
 .github/workflows/lab-stack.yml runs it on a GitHub-hosted runner; it has nothing to do with a real controller.
 
 The controller's logs hold the database password and are never read. Credentials are made up for the run. What is
@@ -195,16 +193,12 @@ print("CREATED");
         raise RuntimeError(f"admin login refused: {creds.hide(str(again))}")
 
 
-def start_sim(folder, mac, units, variant=False):
+def start_sim(folder, mac, units):
     env = env_file(folder, "sim.env", {
         "DEVICE_BACKEND": "sim", "DEVICE_MAC": mac, "INFORM_URL": f"http://{CONTROLLER_IP}:8080/inform",
         "DEVICE_STACK_UNITS": str(units), "DEVICE_CFG_HISTORY": "20", **MODEL})
-    mount, command = [], []
-    if variant:
-        mount = ["-v", f"{os.path.join(TOOLS, 'lab-stack-master.py')}:/lab/shim.py:ro"]
-        command = ["python", "/lab/shim.py"]
     docker("run", "-d", "--name", SIM, "--network", NETWORK, "--ip", SIM_IP, "--env-file", env,
-           "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "-v", f"{VOLUME}:/state", *mount, AGENT_IMAGE, *command)
+           "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "-v", f"{VOLUME}:/state", AGENT_IMAGE)
 
 
 def stop_sim(api, mac):
@@ -273,11 +267,11 @@ def set_ports(api, device, changed):
     return answers
 
 
-def run_switch(folder, api, mac, units, network_id, variant=False):
+def run_switch(folder, api, mac, units, network_id):
     """Adopt the simulated switch with `units` units, change its ports; returns (what happened, the config texts)."""
     out, cfgs = {"units": units}, {}
-    log(f"--- {units} unit(s){', unit 1 with the device MAC' if variant else ''}")
-    start_sim(folder, mac, units, variant)
+    log(f"--- {units} unit(s)")
+    start_sim(folder, mac, units)
 
     def pending():
         d = api.device(mac)
@@ -413,17 +407,12 @@ def block(title, lines):
             "</details>", ""]
 
 
-def notes(stack, variant, variant_cfgs):
+def notes(stack):
     """Lines under the verdict that do not change it."""
     out = []
     answers = stack.get("override_answers") or []
     if len(answers) > 1 and answers[-1].get("rc") == "ok":
         out.append(f"port settings were refused ({answers[0].get('msg')}) until sent with an empty oob_port_config")
-    if variant:
-        lacking = missing(variant, variant_cfgs)
-        result = "works" if not lacking else "; ".join(lacking) if not variant["adopted"] else \
-            "works in part: " + "; ".join(lacking)
-        out.append(f"variant, unit 1's stack_table MAC = the device's MAC: {result}")
     return out
 
 
@@ -501,8 +490,6 @@ def main():
             control = run_switch(folder, api, "02:4e:49:43:00:01", 1, network_id)
             stop_sim(api, "02:4e:49:43:00:01")
             stack = run_switch(folder, api, "02:4e:49:43:00:02", 2, network_id)
-            stop_sim(api, "02:4e:49:43:00:02")
-            variant = run_switch(folder, api, "02:4e:49:43:00:03", 2, network_id, variant=True)
         except Exception as exc:
             sys.exit(creds.hide(f"the test could not run: {type(exc).__name__}: {exc}"))
         finally:
@@ -510,9 +497,9 @@ def main():
                 docker("rm", "-f", "-v", name, check=False)
             docker("volume", "rm", "-f", VOLUME, check=False)
             docker("network", "rm", NETWORK, check=False)
-        clean = scrub(folder, args.out, {"control": control, "stack": stack, "variant": variant}, creds)
+        clean = scrub(folder, args.out, {"control": control, "stack": stack}, creds)
     code, line = verdict(*clean["control"], *clean["stack"])
-    text = report(version, clean, line, notes(clean["stack"][0], *clean["variant"]))
+    text = report(version, clean, line, notes(clean["stack"][0]))
     with open(os.path.join(args.out, "report.md"), "w") as fh:
         fh.write(text)
     print(text)

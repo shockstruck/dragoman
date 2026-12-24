@@ -224,7 +224,8 @@ SPEC = [
     Setting("DEVICE_POE_CYCLE", "5", "sim", number(0), "Seconds a power cycle cuts a port's power."),
     Setting("DEVICE_STACK_UNITS", "1", "sim", integer(1, 4),
             "Experimental: `2`-`4` makes it report a stack of that many units, each with the port and PoE settings above "
-            "(`docs/protocol.md`, \"Stacking\"; no controller has accepted it yet)."),
+            "(`docs/protocol.md`, \"Stacking\"; UniFi Network 10.6.109 made a switch stack of two simulated units, no "
+            "hardware involved)."),
     # Catalyst backend
     Setting("CISCO_HOST", None, "cisco", host, "The Catalyst's management address.", required=True),
     Setting("CISCO_USER", None, "cisco", None, "Its login (privilege 15).", required=True),
