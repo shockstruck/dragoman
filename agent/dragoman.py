@@ -45,6 +45,7 @@ import rates
 import sshd
 from devauth import DeviceAuth
 from redact import redact, redact_text
+from stack import Stacked, stack_inform, stack_settings
 
 INFORM_URL = os.environ.get("INFORM_URL", "http://controller:8080/inform")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
@@ -139,19 +140,7 @@ def kv(text):
     return out
 
 
-def stack_settings(cfg_kv, units):
-    """{unit_id: {key: value}} from a parsed system_cfg: `stack.N.` keys are unit N's, without the prefix. Keys
-    without one are taken as unit 1's (assumed), which its `stack.1.` keys override."""
-    out = {unit: {} for unit in range(1, units + 1)}
-    out[1].update({k: v for k, v in cfg_kv.items() if not k.startswith("stack.")})
-    for key, value in cfg_kv.items():
-        m = re.fullmatch(r"stack\.(\d+)\.(.+)", key)
-        if m and int(m.group(1)) in out:
-            out[int(m.group(1))][m.group(2)] = value
-    return out
-
-
-class Ports(Backend):
+class Ports(Stacked, Backend):
     """The simulated backend: made-up traffic, a few ports 'connected', counters that only ever grow, and PoE on
     the copper ports with made-up powered devices (backend.py has the contract; cisco.CiscoBackend is the
     real-hardware one, DEVICE_BACKEND=cisco). It configures nothing but its PoE, whose effects it reports: a port
@@ -193,34 +182,13 @@ class Ports(Backend):
                     flat.append(f"switch.port.{(unit - 1) * NUM_PORTS + int(m.group(1))}.{m.group(2)}={value}")
         return "\n".join(flat)
 
-    def place(self, port):
-        """(unit_id, port_idx) of a port numbered through the stack."""
-        unit, idx = divmod(port - 1, NUM_PORTS)
-        return unit + 1, idx + 1
-
     def _name(self, port):
         return "%d/%d" % self.place(port) if self.stack_units > 1 else str(port)
-
-    def stack_port(self, port, unit_id):
-        """A command's port and optional unit_id (absent: unit 1, assumed) as a port number through the stack, or
-        None when the stack has no such port. An ordinary switch ignores unit_id."""
-        if self.stack_units == 1:
-            return port
-        try:
-            unit = 1 if unit_id is None else int(unit_id)
-        except (TypeError, ValueError):
-            return None
-        if not (1 <= unit <= self.stack_units and 1 <= port <= NUM_PORTS):
-            return None
-        return (unit - 1) * NUM_PORTS + port
-
-    def capabilities(self):
-        fields = super().capabilities()
-        return capabilities.stack_claim(fields) if self.stack_units > 1 else fields
 
     def __init__(self):
         rnd = random.Random(MAC)
         self.stack_units = STACK_UNITS
+        self.unit_sizes = [NUM_PORTS] * STACK_UNITS
         if self.stack_units > 1:
             self.limits = {**self.limits, "max_aggregate_sessions":
                            min(NUM_PORTS // 2 * self.stack_units, capabilities.STACK_MAX_AGGREGATES)}
@@ -246,7 +214,10 @@ class Ports(Backend):
     def poe_ports(self):
         return {i: POE_CAPS for i in self.poe_mode}
 
-    def unit_poe_budget(self):
+    def unit_mac(self, unit):
+        return f"02:53:{MAC[9:]}:{unit:02x}"   # made up, locally administered
+
+    def unit_poe_budget(self, unit=1):
         return POE_BUDGET if POE_PORTS else 0
 
     def poe_budget(self):
@@ -353,28 +324,6 @@ def with_environment(body, env):
     body.update({k: v for k, v in env.items() if v is not None})
     for k in [k for k, v in env.items() if v is None]:
         body.pop(k, None)
-    return body
-
-
-def stack_inform(body, ports):
-    """Turn a simulated stack's inform into UniFi's stack format: one inform, a stack_table row per unit, and every
-    port row's unit_id with port_idx from 1 on each unit (docs/protocol.md, "Stacking": an experiment). Unit 1 is the
-    device itself, with its MAC and serial: Network 10.6.109 made no switch stack of a unit 1 with another MAC."""
-    table = []
-    for unit in range(1, ports.stack_units + 1):
-        used = sum(float(r.get("poe_power") or 0) for r in body["port_table"] if ports.place(r["port_idx"])[0] == unit)
-        mac = MAC if unit == 1 else f"02:53:{MAC[9:]}:{unit:02x}"   # units 2 up: made up, locally administered
-        entry = {"unit_id": unit, "role": {1: "controller", 2: "backup"}.get(unit, "member"), "mac": mac,
-                 "serial": mac.replace(":", "").upper(), "version": body["version"],
-                 "total_max_power": ports.unit_poe_budget()}
-        if used:
-            entry["poe_power_used"] = f"{used:.2f}"
-        table.append(entry)
-    for row in body["port_table"]:
-        row["unit_id"], row["port_idx"] = ports.place(row["port_idx"])
-        if "aggregated_by" in row:
-            row["aggregated_by"] = ports.place(row["aggregated_by"])[1]
-    body.update(stack_unit=1, stack_table=table, stack_neighbor_table=[])
     return body
 
 

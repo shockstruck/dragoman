@@ -29,7 +29,7 @@ import urllib.request
 
 import asyncssh
 
-from backend import Backend, dispatch
+from backend import COMMANDS, Backend, dispatch, port_arg
 import cisco_drift as drift
 import cisco_seed
 import controller_api
@@ -51,9 +51,11 @@ import cisco_objects
 import cisco_telemetry
 import cisco_cmd
 import cisco_poe
+import cisco_stack
 import pin
 import cisco_portstate
 import lifecycle
+from stack import Stacked
 
 log = logging.getLogger("dragoman.cisco")
 
@@ -224,8 +226,9 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     the operator withholds is skipped, and its blocks left out, so nothing is written or removed for it.
     `keep_open` (the management addresses of a switch managed in band), `hand_svis` and `hand_routing` (an SVI or
     `ip routing` the agent did not make) come from the running config (cisco_mgmt.py). `poe` names the ports whose
-    PoE the controller sets (CISCO_POE_PORTS, cisco_poe.py). Returns (blocks, notes);
-    commands() turns two of these into the IOS commands between them."""
+    PoE the controller sets (CISCO_POE_PORTS, cisco_poe.py). cfg["left"] (a stack only) holds the ports that are left
+    as the switch has them, with no block and no line of their own; cfg["missing"] those of an absent stack member.
+    Returns (blocks, notes); commands() turns two of these into the IOS commands between them."""
     out, notes = {}, list(cfg.get("notes", []))
     claimed = (lambda name: True) if features is None else features.__contains__
     # Port keys of the withheld edge-port features (the controller sends the voice line even without the LLDP-MED
@@ -235,7 +238,16 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
         cfg = dict(cfg, ports={i: {k: v for k, v in p.items() if k not in drop} for i, p in cfg["ports"].items()})
     if not claimed("dot1x"):
         cfg = dict(cfg, dot1x=None)
-    member_of, masters, span, lag_notes = lagmirror.plan(cfg["ports"], port_names)
+    left, missing = cfg.get("left", frozenset()), cfg.get("missing", frozenset())
+    wanted = cfg["ports"]
+    if left:
+        wanted = {i: p for i, p in wanted.items() if not (p.get("opmode") == "mirror" and (
+            i in left or ascii_int(p.get("mirror_port"), 1, len(port_names)) in missing))}
+        if uplink in left and cfg["site"]["dhcp_snoop"] is not None:
+            # Snooping without the trust line on the uplink would drop every DHCP offer.
+            cfg = dict(cfg, site=dict(cfg["site"], dhcp_snoop=None))
+            notes.append("DHCP snooping left as the switch has it: the uplink port is left alone")
+    member_of, masters, span, lag_notes = lagmirror.plan(wanted, port_names, stack="left" in cfg)
     notes += lag_notes
     g = ["lldp run"]   # UniFi draws its topology from LLDP; IOS-XE has it off by default
     if softmax:   # qos_softmax(): None leaves the switch's buffer setting alone
@@ -267,6 +279,9 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     if claimed("igmp-snooping"):   # withheld: no IGMP line and no "mrouter" block, so the switch's own are kept
         mc_g, out["mrouter"] = multicast.render(cfg, port_names, member_of, masters, notes)
         g += mc_g
+        if left:
+            skip = {multicast.short_name(port_names[i - 1]) for i in left}
+            out["mrouter"] = [l for l in out["mrouter"] if l.split()[-1] not in skip]
     out["global"] = g
     if blocked is not None:
         vids = {int(d["id"]) for d in cfg["vlans"].values()} | {1}
@@ -274,10 +289,12 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     guarded = any(cisco_stp.bpdu_guard(cfg["ports"].get(i, {})) for i in range(1, len(port_names) + 1))
     out["@stp"] = cisco_stp.global_block(cfg, stp_mode, guarded, notes)
     if claimed("egress-rate-limit"):
-        out["@egress"] = edgeport.egress_block(cfg, len(port_names))   # policy-maps before the ports that use them
+        out["@egress"] = edgeport.egress_block(cfg, len(port_names), left)   # policy-maps before the ports that use them
     auth = dot1x.checked(cfg.get("dot1x"), {int(d["id"]) for d in cfg["vlans"].values()}, notes)
     mab = False
     for idx, ifname in enumerate(port_names, start=1):
+        if idx in left:
+            continue
         p = cfg["ports"].get(idx, {})
         lines = []
         desc = description(p.get("name"))
@@ -463,7 +480,7 @@ def mbps(speed_bps):
     return 10000 if s >= 10_000_000_000 else 1000 if s >= 1_000_000_000 else 100 if s >= 100_000_000 else 10 if s else 0
 
 
-class CiscoBackend(Backend):
+class CiscoBackend(Stacked, Backend):
     # What the translator honours (capabilities.py); each is in docs/cisco.md with its IOS form. Partly: storm
     # control (unknown unicast is logged, not sent), port security (an empty MAC list leaves the port open),
     # advanced IGMP snooping (flood unknown multicast is logged, not sent) and LLDP-MED (the voice VLAN is advertised
@@ -490,6 +507,13 @@ class CiscoBackend(Backend):
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.mgig = mgig_ports(os.environ.get("CISCO_MGIG_PORTS", ""), self.ports)
         self.poe = poe_port_names(os.environ.get("CISCO_POE_PORTS", ""), self.ports)
+        # CISCO_STACK=1: one UniFi stack, a unit per stack member (cisco_stack.py).
+        self.stack = os.environ.get("CISCO_STACK", "0") == "1"
+        self.unit_sizes = cisco_stack.unit_sizes(self.ports) if self.stack else [len(self.ports)]
+        self.stack_units = len(self.unit_sizes)
+        self.stack_file = os.path.join(state_dir, "cisco-stack.json")   # the members' MACs, from `show switch`
+        self._unit_macs = self._load_unit_macs() if self.stack else {}
+        self._present, self._channeled, self._left_used = None, frozenset(), frozenset()
         self._poe, self._poe_available, self._poe_failed = {}, {}, False   # the last `show power inline`
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.require_uplink = os.environ.get("CISCO_REQUIRE_UPLINK", "1") == "1"
@@ -510,6 +534,8 @@ class CiscoBackend(Backend):
         self.limits = {"max_aggregate_sessions": min(len(self.ports) // 2, lagmirror.MAX_CHANNEL, MAX_AGGREGATES),
                        "max_mirror_sessions": 1, "max_vlan_count": 1000, "max_l3_intf": 64,
                        "max_static_routes": 256, "max_custom_ip_acls": cisco_acl.MAX_RULES}
+        if self.stack:
+            self.features = self.features - {"lacp"}   # aggregation is not translated for a stack
         self.save = os.environ.get("CISCO_SAVE", "0") == "1"
         self.ssh_timeout = 15   # seconds to wait for any answer from the switch's CLI
         self.boot = drift.BootWatch(state_dir)
@@ -590,14 +616,15 @@ class CiscoBackend(Backend):
         stp = self._stp_ports()
         applied = self._applied()   # the oper model has no edge leaf: fall back to the portfast we configured
         modules = self.tel.transceivers()
+        missing = self._missing_ports()   # an absent stack member's ports keep their rows, down
         rows = []
         for idx, name in enumerate(self.ports, start=1):
-            i = ifs.get(name)
+            i = None if idx in missing else ifs.get(name)
             s = i["stats"] if i else {}
             up = bool(i and i["up"])
             mgig = name in self.mgig
             sfp = name.startswith("TenGigabitEthernet") and not mgig
-            mt = macs.get(name, [])
+            mt = [] if idx in missing else macs.get(name, [])
             cap = lambda k: _int(s.get(k))
             rows.append({
                 "port_idx": idx, "name": name, "enable": i["admin_up"] if i else True, "up": up,
@@ -635,7 +662,9 @@ class CiscoBackend(Backend):
             up["is_uplink"] = True
         # Channels as IOS reports them (members, bundled, LACP partner); the applied record until the first read.
         groups = self.portstate.lag_groups(self.ports)
-        if groups is None:
+        if self.stack:
+            pass   # aggregation is not claimed, and a channel across members has no form in a stack's port table
+        elif groups is None:
             lagmirror.annotate(rows, self._lags)
         else:
             lagmirror.annotate(rows, {g: v["members"] for g, v in groups.items()}, groups)
@@ -643,7 +672,7 @@ class CiscoBackend(Backend):
         return rows
 
     def offline(self):
-        return bool(self._stale_since) and time.time() - self._stale_since >= STALE_MAX
+        return bool(self._stale_since) and time.time() - self._stale_since >= STALE_MAX or bool(self._unknown_members())
 
     def cut_off(self):
         """The switch is managed out of band, so the agent still reaches it when its uplink is unplugged; a real
@@ -666,6 +695,9 @@ class CiscoBackend(Backend):
         refused = self.pins.refused()
         if refused:
             return f"pin REFUSED: {', '.join(refused)} (docs/cisco.md, \"Identity pinning\")"
+        if self._unknown_members():
+            return (f"stack: `show switch` on {self.host} has not listed member "
+                    f"{', '.join(map(str, self._unknown_members()))}: not informing")
         if self.offline():
             return f"{self.host} unreachable for {int(time.time() - self._stale_since)} s: not informing"
         return None
@@ -683,6 +715,7 @@ class CiscoBackend(Backend):
             oper = {}
         cmds = ([] if oper else ["show spanning-tree"]) + cisco_portstate.SHOWS + [dot1x.SESSIONS]
         cmds += [cisco_poe.SHOW] if self.poe else []
+        cmds += [cisco_stack.SHOW_SWITCH] if self.stack else []
         try:
             outputs = dict(zip(cmds, asyncio.run(self._show(cmds))))
         except Exception as exc:
@@ -693,6 +726,8 @@ class CiscoBackend(Backend):
         elif "show spanning-tree" in outputs:
             self._stp = cisco_stp.parse_show(outputs["show spanning-tree"])
         self.portstate.update(outputs)
+        if cisco_stack.SHOW_SWITCH in outputs:
+            self._observe_members(outputs[cisco_stack.SHOW_SWITCH])
         if cisco_poe.SHOW in outputs:
             self._read_poe(outputs[cisco_poe.SHOW])
         if not cisco_portstate.refused(outputs.get(dot1x.SESSIONS)):
@@ -713,11 +748,113 @@ class CiscoBackend(Backend):
         return {idx: cisco_poe.CAPS for idx, name in enumerate(self.ports, start=1) if name in self.poe}
 
     def poe_budget(self):
-        return cisco_poe.budget(self._poe_available, cisco_cmd.members(self.poe))
+        members = cisco_cmd.members(self.poe)
+        if self.stack:
+            members = [m for m in members if m in (self._present or ())]
+        return cisco_poe.budget(self._poe_available, members)
 
     def poe_status(self):
+        missing = self._missing_ports()
         return {idx: cisco_poe.status(self._poe[name]) for idx, name in enumerate(self.ports, start=1)
-                if name in self.poe and name in self._poe}
+                if name in self.poe and name in self._poe and idx not in missing}
+
+    # --- the stack (CISCO_STACK=1) ---
+    def unit_mac(self, unit):
+        return self._unit_macs[unit]
+
+    def unit_poe_budget(self, unit):
+        here = unit in cisco_cmd.members(self.poe) and unit in (self._present or ())
+        return cisco_poe.budget(self._poe_available, [unit] if here else [])
+
+    def stack_port(self, port, unit_id):
+        flat = super().stack_port(port, unit_id)
+        if flat is not None and flat in self._missing_ports():
+            log.info("stack: member %d is missing; nothing is sent for its ports", self.place(flat)[0])
+            return None
+        return flat
+
+    def missing_names(self):
+        return {self.ports[i - 1] for i in self._missing_ports()}
+
+    def _missing_ports(self):
+        """The ports of stack members `show switch` does not show as ready (all of them before the first read)."""
+        if not self.stack:
+            return frozenset()
+        present = self._present or ()
+        return frozenset(i for i in range(1, len(self.ports) + 1) if self.place(i)[0] not in present)
+
+    def _unknown_members(self):
+        """The members with no identity to report yet: every one until `show switch` has been read, then those it
+        has never listed. Unit 1 reports the device's own."""
+        if not self.stack:
+            return []
+        return [u for u in range(1, self.stack_units + 1)
+                if self._present is None or (u > 1 and u not in self._unit_macs)]
+
+    def _load_unit_macs(self):
+        try:
+            with open(self.stack_file) as fh:
+                return {int(k): str(v) for k, v in json.load(fh).items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _observe_members(self, text):
+        """Which members are there, and their MACs, from `show switch`. An unreadable answer keeps the last one."""
+        read = cisco_stack.parse_switch(text)
+        if read is None:
+            log.info("stack: `%s` on %s could not be read", cisco_stack.SHOW_SWITCH, self.host)
+            return
+        units = range(1, self.stack_units + 1)
+        present = frozenset(u for u in units if u in read and read[u]["present"])
+        if present != self._present:
+            gone = [u for u in units if u not in present]
+            log.info("stack: %s", f"member {', '.join(map(str, gone))} missing: its ports are reported down and "
+                     "nothing is written for them" if gone else "every member is there")
+            if self._present is not None and present - self._present:
+                self._reapply = True   # a member is back: compare its ports now
+            self._present = present
+        macs = {**self._unit_macs, **{u: read[u]["mac"] for u in present}}
+        if macs != self._unit_macs:
+            self._unit_macs = macs
+            tmp = self.stack_file + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                json.dump(macs, fh)
+            os.replace(tmp, self.stack_file)
+
+    def _observe_channels(self, running):
+        """The ports the switch itself has in a port-channel. Without aggregation in UniFi's stack there is no way to
+        ask for that, so they are left as they are rather than taken out of the channel."""
+        sections = drift.parse_running(running)[1]
+        channeled = frozenset(i for i, name in enumerate(self.ports, start=1)
+                              if any(l.startswith("channel-group ") for l in sections.get(f"interface {name}", [])))
+        if channeled - self._channeled:
+            log.info("stack: %s in a port-channel on the switch; left as they are (aggregation is not translated for "
+                     "a stack)", ", ".join(self.ports[i - 1] for i in sorted(channeled)))
+        self._channeled = channeled
+
+    def _untouched(self, base):
+        """`base` without what commands() would remove of a stack's left-alone ports: port-channels, their and the
+        ports' multicast router lines, and mirror sessions of an absent member."""
+        base = {k: v for k, v in base.items() if not lagmirror.is_channel(k)}
+        if "mrouter" in base:
+            skip = {multicast.short_name(self.ports[i - 1]) for i in self._left_used}
+            base["mrouter"] = [l for l in base["mrouter"]
+                               if l.split()[-1] not in skip and not l.split()[-1].startswith("Po")]
+        if "monitor" in base:
+            gone = {multicast.short_name(n) for n in self.missing_names()} | self.missing_names()
+            drop = {l.split()[2] for l in base["monitor"] if gone & set(l.split())}
+            base["monitor"] = [l for l in base["monitor"] if l.split()[2] not in drop]
+        return base
+
+    def _parse(self, system_cfg):
+        """parse_cfg(), for a stack after numbering the units' settings through it."""
+        if not self.stack:
+            return parse_cfg(system_cfg)
+        flat, aggregated, notes = cisco_stack.flatten(system_cfg, self.unit_sizes)
+        cfg = parse_cfg(flat)
+        cfg["notes"] = notes + cfg["notes"]
+        cfg["left"] = frozenset(aggregated)
+        return cfg
 
     def _dot1x_fields(self, idx, name, applied):
         """dot1x_mode / dot1x_status of a port, from the controller's config, the lines applied to the port and the
@@ -726,7 +863,7 @@ class CiscoBackend(Backend):
         if text is None:
             return dot1x.port_fields(None, {}, [], None)
         if self._parsed[0] is not text:
-            self._parsed = (text, parse_cfg(text))
+            self._parsed = (text, self._parse(text))
         cfg = self._parsed[1]
         authorized = None if self._auth is None else self._auth.get(name, False)
         return dot1x.port_fields(cfg.get("dot1x"), cfg["ports"].get(idx, {}), applied.get(name), authorized)
@@ -847,7 +984,12 @@ class CiscoBackend(Backend):
                 log.info("translator: the switch's own addresses could not be read; blocked clients left as they "
                          "are on the switch until they can")
                 blocked, own = None, frozenset()
-        return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
+        cfg = self._parse(system_cfg)
+        if self.stack:
+            self._left_used = self._channeled | self._missing_ports()
+            cfg["left"] |= self._left_used
+            cfg["missing"] = self._missing_ports()
+        return render(cfg, self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
                       self.radius, features, keep_open, *self._hand, poe=self.poe)
 
     def _own_macs(self):
@@ -880,9 +1022,17 @@ class CiscoBackend(Backend):
     def apply(self, system_cfg):
         """Push what the switch's running config lacks of the controller's config. Returns what _send returns,
         True when nothing was sent, or None when the switch could not be read (nothing was sent)."""
+        why = cisco_stack.refusal(system_cfg, self.stack_units) if self.stack else None
+        if why:
+            # Acknowledged, never applied; no drift check or reapply pushes anything until a usable config comes.
+            self._cfg = self.cmd.last_cfg = None
+            self._reapply = False
+            log.info("stack: config not applied: %s. The switch keeps what it runs", why)
+            return True
         self._cfg = self.cmd.last_cfg = system_cfg
         live = None
-        if self.mgmt is None:   # how the switch is managed decides what may be written (cisco_mgmt.py): read first
+        # How the switch is managed, and which stack members are there, decide what may be written: read first.
+        if self.mgmt is None or (self.stack and self._present is None):
             try:
                 live = self._read_running()
             except (session.SessionError, OSError, asyncssh.Error) as exc:
@@ -896,9 +1046,13 @@ class CiscoBackend(Backend):
         """(show running-config, show vlan brief): in VTP server mode VLANs are not in the running config. The
         running config gets the keepalive each port runs by default written in (cisco_edgeport.annotate_running):
         the built-in copper ports of a 3850 run one without showing it."""
-        running, vlans, keepalive = asyncio.run(self._show(["show running-config", "show vlan brief",
-                                                            edgeport.KEEPALIVE_SHOW]))
+        cmds = ["show running-config", "show vlan brief", edgeport.KEEPALIVE_SHOW]
+        outputs = asyncio.run(self._show(cmds + ([cisco_stack.SHOW_SWITCH] if self.stack else [])))
+        running, vlans, keepalive = outputs[:3]
         self._observe(running)
+        if self.stack:
+            self._observe_members(outputs[3])
+            self._observe_channels(running)
         return edgeport.annotate_running(running, keepalive), vlans
 
     def _observe(self, running):
@@ -925,7 +1079,10 @@ class CiscoBackend(Backend):
         except (session.SessionError, OSError, asyncssh.Error) as exc:
             running = vlans = None
             log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
-        if running is not None and self._rendered_mgmt is None and self._cfg:
+        if running is not None and self.stack and self._present is None:
+            return None   # which members are there is unknown: nothing is written
+        stale = self.stack and self._channeled | self._missing_ports() != self._left_used
+        if running is not None and (self._rendered_mgmt is None or stale) and self._cfg:
             desired = self._render(self._cfg)[0]   # rendered before the switch could be read: now it is known
         if running is not None:
             desired, notes = self._settle_poe(desired, running, self._applied() if record is None else record)
@@ -944,6 +1101,8 @@ class CiscoBackend(Backend):
             if self.apply_enabled:   # a dry run pushed nothing, so no drift is known to come back after a push
                 found = self.repairs.known(desired, found)
             base = drift.live_base(desired, running, vlans, record, found)
+        if self.stack:
+            base = self._untouched(base)
         cmds = commands(desired, base)
         if not cmds:
             log.info("translator: nothing to change on %s", self.host)
@@ -985,6 +1144,11 @@ class CiscoBackend(Backend):
             return lifecycle.HELD
         found = drift.diff(desired, running, vlans)
         bad = cisco_seed.blocking(found, switch_vlans)
+        if not bad and self._missing_ports():
+            if self._held_t - self._held_logged >= HELD_RELOG:
+                self._held_logged = self._held_t
+                log.info("first push: HOLDING: a stack member is missing, so its ports cannot be compared")
+            return lifecycle.HELD
         if not bad:
             self.first.release()
             self._held_seen = self._seed_notes = None
@@ -1013,7 +1177,7 @@ class CiscoBackend(Backend):
                          "switch, or set FIRST_PUSH=apply to let the controller's config through")
         if self.seeder and (ports or device):
             try:
-                done, seed_notes = self.seeder.seed(ports, device)
+                done, seed_notes = self.seeder.seed(ports, device, place=self.place if self.stack else None)
             except (controller_api.APIError, LookupError) as exc:
                 log.info("first push: seeding the controller failed (%s); tried again in %d s", exc, HELD_RECHECK)
                 return lifecycle.HELD
@@ -1038,6 +1202,9 @@ class CiscoBackend(Backend):
         switch not managed out of band): render() left them out, the switch still runs them, and the agent must
         still know they are its own when the feature is claimed again. A kept SVI keeps its `vlan N` line."""
         record = dict(record)
+        if self.stack:   # the blocks of left-alone ports and channels are still the agent's own
+            record.update({k: v for k, v in old.items()
+                           if (k in self.ports or lagmirror.is_channel(k)) and k not in record})
         for feature, keys in self.RECORD_KEYS.items():
             if feature in self.features:
                 continue
@@ -1108,6 +1275,8 @@ class CiscoBackend(Backend):
         if self.first.held:
             return
         running, vlans = self._read_running()   # first: it may change how the config renders (cisco_mgmt.py)
+        if self.stack and self._present is None:
+            return
         desired = self._settle_poe(self._render(self._cfg)[0], running, self._applied())[0]
         found = drift.diff(desired, running, vlans)
         sections = drift.parse_running(running)[1]
@@ -1200,6 +1369,13 @@ class CiscoBackend(Backend):
 
     def command(self, reply):
         # Client blocking is the backend's own; the other commands are cisco_cmd's (same hooks, backend.dispatch).
+        cmd = reply.get("cmd")
+        if self.stack and COMMANDS.get(cmd, (None, None))[1] == "port" and port_arg(reply) is not None:
+            port = self.stack_port(port_arg(reply), reply.get("unit_id"))
+            if port is None:
+                log.info("cmd %s: no such port in the stack; ignored", cmd)
+                return
+            reply = dict(reply, port=port)   # cisco_cmd numbers ports through the stack
         dispatch(self if reply.get("cmd") in ("block-sta", "unblock-sta") else self.cmd, reply)
 
     def block_client(self, mac, on):

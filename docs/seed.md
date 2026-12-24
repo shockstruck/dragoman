@@ -61,6 +61,11 @@ record, so the controller's next config describes the switch as it is and passes
 blocking difference are written, each with every field below; other keys of an override (802.1X, and PoE on a port
 not in `CISCO_POE_PORTS`) are kept.
 
+For a Catalyst stack (`CISCO_STACK=1`, `docs/cisco.md`, "Stacks"; **not proven on hardware**) every override is
+written with its `unit_id`, and another unit's entry for the same port number is not touched. If the controller
+refuses the write with `api.err.OobPortNotSupported` (the model has an out-of-band port the agent does not claim), it
+is sent once more with `"oob_port_config": []`.
+
 | Setting | Meaning |
 |---|---|
 | `CONTROLLER_URL` | `https://<controller>[:port]`; unset, nothing is seeded and the operator sets the ports by hand (the hold ends by itself when they match) |
