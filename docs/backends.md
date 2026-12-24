@@ -47,6 +47,14 @@ controller, repairs drift and handles a switch that stops answering. The backend
 A backend that cannot change its switch sets `read_only`: every config is then only compared and logged. `fit(want,
 notes)` is for where the switch cannot do everything `portcfg.Port` can say: it returns what the switch gets instead.
 
+## Stacks
+
+A backend that presents a switch stack puts `stack.Stacked` (`agent/stack.py`) ahead of its base class and sets
+`stack_units` and `unit_sizes`; with more than one unit it also provides `unit_mac(unit)` and
+`unit_poe_budget(unit)`. Inside the backend ports stay numbered through the stack; `unit_id` appears only in the
+inform, the controller's `stack.N.` settings, its commands and its port overrides. The simulated switch and the
+Catalyst backend (`docs/cisco.md`, "Stacks"; not proven on hardware) do this.
+
 ## Checklist
 
 1. A module `agent/<name>.py` with the backend class, and feature modules `agent/<name>_*.py` as `cisco_*.py` are:

@@ -31,7 +31,8 @@ agent applies it again at start), the record of the last push (`cisco-applied.js
 too), the message log, the switch's pinned certificate and host key, the SSH server's host keys and the heartbeat.
 With `CISCO_POE_PORTS`, `cisco-powercycle.json` names a port whose power a power-cycle has not yet put back; the agent
 restores it after a restart, so losing the volume then leaves the port off (`docs/cisco.md`, "PoE"; **not proven on
-hardware**).
+hardware**). With `CISCO_STACK=1`, `cisco-stack.json` holds the stack members' MACs, so a restart while a member is
+away still reports it under the same identity.
 Every file is mode 0600 and the agent creates the directory 0700. Back it up as a secret. A `state.json` that
 cannot be read stops the agent with a message saying so, rather than starting it unadopted; deleting the file
 forgets the adoption. It does not grow: the message log (`messages.jsonl`, secrets
@@ -176,6 +177,7 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_USER` | required | cisco | Its login (privilege 15). |
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |
 | `CISCO_PORTS` | required | cisco | Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`. |
+| `CISCO_STACK` | `0` | cisco | `1` presents the stack members named in `CISCO_PORTS` as one UniFi switch stack, a unit per member, each with its own port settings; aggregation is not translated (`docs/cisco.md`, "Stacks"; not proven on hardware). |
 | `CISCO_MGIG_PORTS` | unset | cisco | The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware). |
 | `CISCO_POE_PORTS` | unset | cisco | The ports of `CISCO_PORTS` that supply PoE, e.g. `Gi1/0/1-36,Te1/0/37-48`: the controller then turns their power on and off, power-cycles them and shows the watts IOS allocates to them. Unset: no PoE is reported and no `power inline` line is written (`docs/cisco.md`, "PoE"; not proven on hardware). |
 | `CISCO_APPLY` | `0` | cisco | `1` applies the translated config; `0` only logs the commands it would send. |

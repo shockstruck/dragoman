@@ -39,11 +39,12 @@ def lags(ports):
     return out
 
 
-def plan(ports, port_names):
+def plan(ports, port_names, stack=False):
     """What to configure: members {port idx: lag id}, masters {lag id: port idx}, span {session: [lines]}, notes.
     The lowest member is the master: UniFi keeps the aggregation's VLAN and name settings on it, and the channel
     carries that configuration. A mirror's session number is its destination's UniFi port number, so a session
-    keeps its number while others come and go."""
+    keeps its number while others come and go. A stack's ports run past IOS's session numbers: there a destination
+    above MAX_SESSION takes the highest number no mirror destination has."""
     members, masters, span, notes = {}, {}, {}, []
     for lag, idxs in lags(ports).items():
         if not 1 <= lag <= MAX_CHANNEL:
@@ -51,15 +52,21 @@ def plan(ports, port_names):
             continue
         masters[lag] = idxs[0]
         members.update({i: lag for i in idxs})
+    taken = {dst for dst, p in ports.items() if p.get("opmode") == "mirror"}
+    spare = (n for n in range(MAX_SESSION, 0, -1) if n not in taken)
     for dst, p in sorted(ports.items()):
         if p.get("opmode") != "mirror":
             continue
         src = ascii_int(p.get("mirror_port", ""), 0, 10**6) or 0
-        if not 1 <= src <= len(port_names) or src == dst or dst > MAX_SESSION:
+        if not 1 <= src <= len(port_names) or src == dst or (dst > MAX_SESSION and not stack):
             notes.append(f"port {dst}: mirror of port {p.get('mirror_port')!r} is not possible here; not translated")
             continue
-        span[dst] = [f"monitor session {dst} source interface {port_names[src - 1]} both",
-                     f"monitor session {dst} destination interface {port_names[dst - 1]}"]
+        session = dst if dst <= MAX_SESSION else next(spare, None)
+        if session is None:
+            notes.append(f"port {dst}: no SPAN session number left; mirror not translated")
+            continue
+        span[session] = [f"monitor session {session} source interface {port_names[src - 1]} both",
+                         f"monitor session {session} destination interface {port_names[dst - 1]}"]
     return members, masters, span, notes
 
 

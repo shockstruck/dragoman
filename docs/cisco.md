@@ -891,6 +891,61 @@ Reset stats: the UI's per-port and whole-switch Reset Stats are `cmd/devmgr clea
 counters (111255 octets in) read 0 on RESTCONF and in the controller's port table after the first, and "Last
 clearing of show interface counters" moved on every port after the second.
 
+## Stacks
+
+**Not proven on hardware:** no stacked Catalyst has run this. The `show switch` layout is Cisco's documented one, and
+the config shape comes from a controller test with simulated units (`docs/protocol.md`, "What a stack of 48-port
+units is sent").
+
+`CISCO_STACK=1` presents a stacked Catalyst as a UniFi switch stack: one device that informs, with one unit per stack
+member, each with its own port settings in the controller. The default, `0`, presents an ordinary switch.
+
+The units come from the member numbers in `CISCO_PORTS` (`Gi<member>/...`, `Te<member>/...`): the members run from 1
+without a gap, 2 to 4 of them, and each member's ports are listed together, member 1 first. Anything else stops the
+agent at start. A unit's port 1 is the member's first port in the list.
+
+For two WS-C3850-12X48U (48 copper ports and 4 SFP+ each; the controller formed a stack of simulated units of this
+model with 52 ports a unit):
+
+    DEVICE_MODEL=USWF006
+    DEVICE_MODEL_DISPLAY=Switch Enterprise Campus 48S PoE
+    DEVICE_SYSID=61446
+    CISCO_STACK=1
+    CISCO_PORTS=Gi1/0/1-36,Te1/0/37-48,Te1/1/1-4,Gi2/0/1-36,Te2/0/37-48,Te2/1/1-4
+    CISCO_MGIG_PORTS=Te1/0/37-48,Te2/0/37-48
+    CISCO_POE_PORTS=Gi1/0/1-36,Te1/0/37-48,Gi2/0/1-36,Te2/0/37-48
+
+`CISCO_UPLINK` and the port numbers in the agent's log count through the whole stack, in `CISCO_PORTS` order: above,
+unit 2's port 1 is 53.
+
+**Identity.** Unit 1 is the device itself (`DEVICE_MAC`); every other unit reports its member's MAC from
+`show switch`, kept in `cisco-stack.json`. Until `show switch` has been read and has listed every member once, the
+agent does not inform. PoE budget and use are reported per unit.
+
+**Applying.** A config is applied only when it says `stack.status=enabled` and has port and VLAN settings for every
+unit. Otherwise the agent acknowledges it, logs why and sends the switch nothing: without a formed switch stack the
+controller sends a setting of unit 2 as unit 1's. So adopt the device, check that the controller shows one stack with
+every unit, and only then expect changes to reach the switch.
+
+- VLANs are matched across units by VLAN id.
+- Device-wide settings (spanning tree, DHCP snooping, jumbo frames and the rest) and a VLAN's own settings are taken
+  from unit 1; a unit that differs is logged.
+- Mirroring stays inside a unit: the source is a port of the destination's unit. IOS numbers SPAN sessions 1-66, so a
+  destination above port 66 of the stack takes the highest number no other destination has.
+- A port for which the controller sends no `poe` line keeps its PoE as it is.
+
+**Aggregation is not translated yet**, within a unit or across units, and the stack does not claim `lacp`. A port
+the controller shows as aggregated, and a port the switch itself has in a port-channel, are left exactly as the switch
+has them, with a log line: no `channel-group`, no port-channel, no line on the port. If the uplink is one of them,
+DHCP snooping is left as the switch has it too. Port-channel state is not reported.
+
+**Port commands** (power-cycle, re-enabling a port, clearing its counters) need a `unit_id`. One without it is
+ignored and logged: it is not taken as unit 1's, which could cut the power of the wrong device.
+
+**A missing member** (not `Ready` in `show switch`, read once a minute and before each push) keeps its rows, reported
+down, and nothing is written for its ports until it returns; commands for them are ignored. A first push that is
+still held stays held while a member is missing.
+
 ## Sessions
 
 `cisco_session.py` drives the CLI one line at a time: it writes a line, waits for that line's echo, then for the

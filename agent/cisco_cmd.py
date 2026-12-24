@@ -411,7 +411,10 @@ class Commands:
     def tick(self):
         if self.restoring and time.time() >= self.restore_at:
             self.restore_at = time.time() + self.restore_every
+            missing = getattr(self.b, "missing_names", set)()
             for ifname in list(self.restoring):
+                if ifname in missing:
+                    continue
                 try:
                     asyncio.run(self._restore(ifname, check=True))
                 except Exception as exc:   # tick() must not raise
