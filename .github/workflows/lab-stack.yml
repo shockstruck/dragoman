@@ -1,0 +1,35 @@
+# Does a UniFi Network controller accept the simulated two-unit stack? Started by hand only; it runs a throwaway
+# controller inside the job (tools/lab-stack.py, docs/testing.md "Stack test"), uses no secrets and publishes nothing.
+name: lab-stack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-stack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - run: docker build -t dragoman:lab agent/
+      - run: python tools/lab-stack.py --out "$RUNNER_TEMP/lab-stack"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lab-stack
+          path: ${{ runner.temp }}/lab-stack/
+          if-no-files-found: warn
+          retention-days: 14
