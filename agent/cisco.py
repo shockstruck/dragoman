@@ -514,6 +514,7 @@ class CiscoBackend(Stacked, Backend):
         self.stack_file = os.path.join(state_dir, "cisco-stack.json")   # the members' MACs, from `show switch`
         self._unit_macs = self._load_unit_macs() if self.stack else {}
         self._present, self._channeled, self._left_used = None, frozenset(), frozenset()
+        self._left = frozenset()   # every port the last render left alone, aggregated ones too
         self._poe, self._poe_available, self._poe_failed = {}, {}, False   # the last `show power inline`
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.require_uplink = os.environ.get("CISCO_REQUIRE_UPLINK", "1") == "1"
@@ -834,15 +835,18 @@ class CiscoBackend(Stacked, Backend):
 
     def _untouched(self, base):
         """`base` without what commands() would remove of a stack's left-alone ports: port-channels, their and the
-        ports' multicast router lines, and mirror sessions of an absent member."""
+        ports' multicast router lines, mirror sessions onto them, and those of an absent member."""
         base = {k: v for k, v in base.items() if not lagmirror.is_channel(k)}
         if "mrouter" in base:
-            skip = {multicast.short_name(self.ports[i - 1]) for i in self._left_used}
+            skip = {multicast.short_name(self.ports[i - 1]) for i in self._left}
             base["mrouter"] = [l for l in base["mrouter"]
                                if l.split()[-1] not in skip and not l.split()[-1].startswith("Po")]
         if "monitor" in base:
             gone = {multicast.short_name(n) for n in self.missing_names()} | self.missing_names()
-            drop = {l.split()[2] for l in base["monitor"] if gone & set(l.split())}
+            left = {self.ports[i - 1] for i in self._left}
+            left |= {multicast.short_name(n) for n in left}
+            drop = {l.split()[2] for l in base["monitor"]
+                    if gone & set(l.split()) or (l.split()[3] == "destination" and l.split()[-1] in left)}
             base["monitor"] = [l for l in base["monitor"] if l.split()[2] not in drop]
         return base
 
@@ -989,6 +993,7 @@ class CiscoBackend(Stacked, Backend):
             self._left_used = self._channeled | self._missing_ports()
             cfg["left"] |= self._left_used
             cfg["missing"] = self._missing_ports()
+            self._left = cfg["left"]
         return render(cfg, self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
                       self.radius, features, keep_open, *self._hand, poe=self.poe)
 
@@ -1371,6 +1376,9 @@ class CiscoBackend(Stacked, Backend):
         # Client blocking is the backend's own; the other commands are cisco_cmd's (same hooks, backend.dispatch).
         cmd = reply.get("cmd")
         if self.stack and COMMANDS.get(cmd, (None, None))[1] == "port" and port_arg(reply) is not None:
+            if reply.get("unit_id") is None:   # assuming unit 1 could act on the wrong member's device
+                log.info("cmd %s: no unit_id, so the stack member is unknown; ignored", cmd)
+                return
             port = self.stack_port(port_arg(reply), reply.get("unit_id"))
             if port is None:
                 log.info("cmd %s: no such port in the stack; ignored", cmd)

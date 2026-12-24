@@ -262,6 +262,21 @@ class ApplyTest(Base):
         self.assertIn(f"interface {H1}", cmds)
         self.assertIn("Port-channel1", self.b._applied())
 
+    def test_an_aggregated_port_keeps_its_multicast_router_line_and_mirror_session(self):
+        snooping = ("stack.1.switch.vlan.2.igmp_snooping=true\nstack.2.switch.vlan.3.igmp_snooping=true\n"
+                    "stack.2.switch.vlan.3.igmp_mroute_port.1=5\nstack.2.switch.vlan.3.igmp_mroute_port.2=7\n")
+        mirror = {"opmode": "mirror", "mirror_port": "9"}
+        self.apply(config({(2, 5): mirror}, extra=snooping))
+        session = N + 5
+        self.answers["show running-config"] = (
+            "ip igmp snooping vlan 30 mrouter interface Gi2/0/5\n"
+            "ip igmp snooping vlan 30 mrouter interface Gi2/0/7\n"
+            f"monitor session {session} source interface Gi2/0/9\n"
+            f"monitor session {session} destination interface Gi2/0/5\n"
+            f"interface {H5}\n!\ninterface GigabitEthernet2/0/7\n!\n")
+        cmds = self.apply(config({(2, 5): {"opmode": "aggregate", "lag": "1"}}, extra=snooping))
+        self.assertFalse([l for l in cmds if "Gi2/0/5" in l or H5 in l or f"monitor session {session}" in l], cmds)
+
     def test_a_channel_on_the_switch_is_left_alone(self):
         self.answers["show running-config"] = f"interface {H5}\n channel-group 3 mode active\n!\n"
         cmds = self.apply(config())
@@ -356,7 +371,7 @@ class MissingMemberTest(Base):
 class CommandTest(Base):
     def test_unit_id_picks_the_member(self):
         self.b.table()
-        for reply, want in (({"port": 3, "unit_id": 2}, N + 3), ({"port": 3}, 3), ({"port_idx": 3, "unit_id": 1}, 3)):
+        for reply, want in (({"port": 3, "unit_id": 2}, N + 3), ({"port": 3, "unit_id": 1}, 3), ({"port_idx": 3, "unit_id": 1}, 3)):
             with mock.patch.object(self.b.cmd, "power_cycle") as cycle:
                 self.b.command({"cmd": "power-cycle", **reply})
             cycle.assert_called_once_with(want)
@@ -364,6 +379,21 @@ class CommandTest(Base):
             with mock.patch.object(self.b.cmd, "power_cycle") as cycle:
                 self.b.command({"cmd": "power-cycle", **reply})
             cycle.assert_not_called()
+
+    def test_a_port_command_without_unit_id_sends_nothing(self):
+        # No config applied, no port table read: unit 1 must not be assumed.
+        for cmd, hook in (("power-cycle", "power_cycle"), ("port-recovery", "port_recovery"),
+                          ("clear-counters", "clear_counters")):
+            for reply in ({"port": 3}, {"port_idx": 3}, {"port": 3, "unit_id": None}):
+                with mock.patch.object(self.b.cmd, hook) as sent:
+                    self.b.command({"cmd": cmd, **reply})
+                sent.assert_not_called()
+            for unit, want in ((1, 3), (2, N + 3)):
+                with mock.patch.object(self.b, "_missing_ports", return_value=frozenset()), \
+                        mock.patch.object(self.b.cmd, hook) as sent:
+                    self.b.command({"cmd": cmd, "port": 3, "unit_id": unit})
+                sent.assert_called_once_with(want)
+        self.assertEqual(self.pushed, [])
 
 
 class OobController(FakeController):

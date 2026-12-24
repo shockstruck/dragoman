@@ -939,6 +939,9 @@ the controller shows as aggregated, and a port the switch itself has in a port-c
 has them, with a log line: no `channel-group`, no port-channel, no line on the port. If the uplink is one of them,
 DHCP snooping is left as the switch has it too. Port-channel state is not reported.
 
+**Port commands** (power-cycle, re-enabling a port, clearing its counters) need a `unit_id`. One without it is
+ignored and logged: it is not taken as unit 1's, which could cut the power of the wrong device.
+
 **A missing member** (not `Ready` in `show switch`, read once a minute and before each push) keeps its rows, reported
 down, and nothing is written for its ports until it returns; commands for them are ignored. A first push that is
 still held stays held while a member is missing.
