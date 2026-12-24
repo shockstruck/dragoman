@@ -49,6 +49,13 @@ class PortTableTest(unittest.TestCase):
             self.assertIn("sfp_found", row)
         self.assertEqual({r["media"] for r in rows[:36]}, {"GE"})
 
+    def test_network_module_ports_of_a_stack_stay_sfp_plus(self):
+        for module in ("1-4", "1-8"):   # C3850-NM-4-10G, C3850-NM-8-10G
+            ports = f"Te1/0/37-48,Te1/1/{module},Te2/0/37-48,Te2/1/{module}"
+            rows = backend(ports, "Te1/0/37-48,Te2/0/37-48").table()
+            got = {(("/1/" in r["name"]), r["media"], r["speed_caps"]) for r in rows}
+            self.assertEqual(got, {(False, "10GE", 1049064), (True, "SFP+", 1048928)}, module)
+
     def test_a_named_port_drops_a_module_the_switch_reports_for_it(self):
         row = backend(FIXTURE_PORTS, "Te1/1/3").table()[3]
         self.assertEqual(described(row), ("10GE", 1049064, True, []))

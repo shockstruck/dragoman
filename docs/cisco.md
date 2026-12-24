@@ -52,6 +52,22 @@ logged and not sent, because the values IOS takes above 2.5G are not confirmed.
 
 **Not proven on hardware:** no multigigabit Catalyst has run this, and no controller has been shown these ports.
 
+### Network module ports
+
+A 3850's uplink ports depend on its network module. Map the names Cisco's hardware installation guide gives for it
+(switch 1 shown; the second switch of a stack is `2/1/x`), and leave them out of `CISCO_MGIG_PORTS`:
+
+| Module | In `CISCO_PORTS` |
+|---|---|
+| C3850-NM-4-1G | `Gi1/1/1-4` (reported as gigabit copper, `GE`, though they are SFP slots) |
+| C3850-NM-2-10G | `Gi1/1/1-2,Te1/1/3-4` |
+| C3850-NM-4-10G | `Te1/1/1-4` |
+| C3850-NM-8-10G | `Te1/1/1-8` |
+| C3850-NM-2-40G | with 4x10G breakout cables `Te1/1/1-8`; its 40G ports (`FortyGigabitEthernet`) cannot be mapped |
+
+Only the C3850-NM-2-10G's 10G slots have been run (on a 3850-24T). The other rows are from Cisco's guide and are
+**not proven on hardware**.
+
 Power supplies (`Power Supply A/B`: `Normal`, or `Shutdown` with no input) have no place in a UniFi inform that we
 know of; a supply changing state is logged by the agent. On both tested switches supply A is `Shutdown`: one supply
 fitted.
