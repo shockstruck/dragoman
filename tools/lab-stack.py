@@ -61,7 +61,15 @@ QUESTIONS = {
     6: "Order of events between adoption and the stack",
     7: "Port overrides by unit",
     8: "Power-cycle of a unit 2 port",
+    9: "Two override groups at once",
+    10: "An override group beside a lag_groups entry across units",
+    11: "Two lag_groups entries across units",
+    12: "Two lag_groups entries, each within one unit",
+    13: "Settings of an aggregated group",
 }
+LAG_QUESTIONS = (9, 10, 11, 12, 13)
+# The member ports of the groups whose settings question 13 changes.
+LAG_SETTING_PORTS = (5, 7, 8)
 STACKING = "/v2/api/site/default/stacking"
 # One port changed on each unit: (unit_id, port_idx). The control switch has unit 1's only.
 CHANGES = ((1, 2), (2, 3))
@@ -264,12 +272,35 @@ def port_override(unit, idx, stacked, network_id):
     return entry
 
 
-def v2_record(api, mac):
-    """What the web UI reads of the device's stack (the v2 device list)."""
+def v2_device(api, mac):
     for d in api.call("/v2/api/site/default/device").get("network_devices", []):
         if d.get("mac") == mac:
-            return {k: d[k] for k in STACK_FIELDS if k in d}
+            return d
     return None
+
+
+def v2_record(api, mac):
+    """What the web UI reads of the device's stack (the v2 device list)."""
+    d = v2_device(api, mac)
+    return None if d is None else {k: d[k] for k in STACK_FIELDS if k in d}
+
+
+def lag_fields(value, at=""):
+    """{path: value} of every field of a record that speaks of aggregation, wherever it sits."""
+    out = {}
+    if isinstance(value, dict):
+        for k, v in value.items():
+            path = f"{at}.{k}" if at else k
+            if re.search(r"(?<!f)lag|aggregat|lacp|op_mode", k):
+                if (k, v) != ("op_mode", "switch"):
+                    out[path] = v
+            else:
+                out.update(lag_fields(v, path))
+    elif isinstance(value, list):
+        for n, item in enumerate(value):
+            port = isinstance(item, dict) and "port_idx" in item
+            out.update(lag_fields(item, f"{at}[{item.get('unit_id')}/{item['port_idx']}]" if port else f"{at}[{n}]"))
+    return out
 
 
 def set_ports(api, device, changed, drop=()):
@@ -543,6 +574,9 @@ class Steps:
             device = self.api.device(self.mac) or {}
             step["stored"] = device.get("port_overrides")
             step["switch_stacks"] = self.api.call(STACKING)
+            if question in LAG_QUESTIONS:
+                step["lag_fields"] = {"device record": lag_fields(device),
+                                      "v2 device list": lag_fields(v2_device(self.api, self.mac))}
         except Exception as exc:
             step["error"] = f"{type(exc).__name__}: {exc}"
             log(f"step failed: {step['error']}")
@@ -633,6 +667,77 @@ def settings_steps(steps, networks):
     steps.power_cycle()
 
 
+def lag_steps(steps, networks):
+    """Whether two aggregation groups can get one number, and who receives a group's VLANs."""
+    n30, n40, n50 = networks
+
+    def port(unit, idx, **fields):
+        return {"unit_id": unit, "port_idx": idx, "name": f"lab-u{unit}p{idx}", **fields}
+
+    def tagged(native, *excluded):
+        return {"forward": "customize", "native_networkconf_id": native, "tagged_vlan_mgmt": "custom",
+                "excluded_networkconf_ids": list(excluded)}
+
+    def aggregate(unit, first, **fields):
+        return port(unit, first, op_mode="aggregate", aggregate_members=[first, first + 1], **fields)
+
+    def group(idx, *members):
+        return {"lag_idx": idx, "unit_lags": [{"unit_index": u, "ports": list(p)} for u, p in members]}
+
+    def across(idx, number=5):
+        return group(idx, (1, [number]), (2, [number]))
+
+    def override(question, title, *changed):
+        steps.ports(question, title, list(changed))
+
+    def no_override(question, *keys):
+        steps.ports(question, "overrides removed: " + ", ".join(f"unit {u} port {i}" for u, i in keys), [],
+                    drop=list(keys))
+
+    def lag_groups(question, title, *groups):
+        steps.lags(question, title, list(groups))
+
+    old = [(e.get("unit_id"), e["port_idx"]) for e in (steps.api.device(steps.mac) or {}).get("port_overrides", [])]
+    steps.ports(9, "every earlier override removed", [], drop=old)
+
+    both = ((1, 3), (2, 7))
+    override(9, "override groups on ports 3-4 of unit 1 and 7-8 of unit 2, in one write",
+             aggregate(1, 3), aggregate(2, 7))
+    no_override(9, *both)
+    override(9, "the override group on unit 1 alone", aggregate(1, 3))
+    override(9, "then the override group on unit 2, in a second write", aggregate(2, 7))
+    no_override(9, *both)
+
+    for idx in (1, 2):
+        override(10, f"the override group on unit 2, before lag_idx {idx}", aggregate(2, 7))
+        lag_groups(10, f"then a lag_groups entry across units with lag_idx {idx}", across(idx))
+        lag_groups(10, "lag_groups emptied")
+        no_override(10, (2, 7))
+    lag_groups(10, "a lag_groups entry across units with lag_idx 1, first", across(1))
+    override(10, "then the override group on unit 2", aggregate(2, 7))
+    no_override(10, (2, 7))
+    lag_groups(10, "lag_groups emptied")
+
+    lag_groups(11, "lag_groups across units: port 5 of each as lag_idx 1, port 6 of each as lag_idx 2",
+               across(1), across(2, 6))
+    lag_groups(11, "lag_groups emptied")
+
+    lag_groups(12, "lag_groups: unit 1 ports 13-14 as lag_idx 1, unit 2 ports 13-14 as lag_idx 2",
+               group(1, (1, [13, 14])), group(2, (2, [13, 14])))
+    lag_groups(12, "lag_groups emptied")
+
+    settings = tagged(n30, n50)
+    override(13, "override group on ports 7-8 of unit 2 with a native and a tagged network",
+             aggregate(2, 7, **settings))
+    no_override(13, (2, 7))
+    lag_groups(13, "a lag_groups entry of port 5 on each unit, no settings yet", across(1))
+    override(13, "those settings on port 5 of unit 1 only", port(1, 5, **settings))
+    steps.ports(13, "those settings on port 5 of unit 2 only", [port(2, 5, **settings)], drop=[(1, 5)])
+    override(13, "those settings on port 5 of both units", port(1, 5, **settings), port(2, 5, **settings))
+    no_override(13, (1, 5), (2, 5))
+    lag_groups(13, "lag_groups emptied")
+
+
 def run_settings(folder, api, networks):
     """The stack-48 scenario; returns (what happened, the config texts)."""
     out, cfgs = {"attempts": [], "steps": []}, {}
@@ -641,7 +746,9 @@ def run_settings(folder, api, networks):
         return out, cfgs
     out["arrivals"], history = arrivals()
     cfgs.update({f"arrived-{name[:-4]}": text for name, text in history.items()})
-    settings_steps(Steps(api, mac, out, cfgs), networks)
+    steps = Steps(api, mac, out, cfgs)
+    settings_steps(steps, networks)
+    lag_steps(steps, networks)
     out["agent_log"] = docker("logs", SIM, check=False).splitlines()[-200:]
     return out, cfgs
 
@@ -652,6 +759,10 @@ def vlan_indexes(text):
     for unit, index, vlan in re.findall(r"^stack\.(\d+)\.switch\.vlan\.(\d+)\.id=(\d+)$", text, re.M):
         out.setdefault(int(unit), {})[int(index)] = int(vlan)
     return out
+
+
+def lag_lines(text):
+    return [l for l in cfg_lines(text) if re.search(r"(?<!f)lag|aggr|lacp|bond|trunk|channel", l)]
 
 
 def config_shape(text):
@@ -674,8 +785,8 @@ def report_settings(version, run, cfgs):
                 f"  - switch stacks: {json.dumps(a.get('switch_stacks'))[:1000]}"]
     out.append("")
     if not any(a.get("formed") for a in run["attempts"]):
-        return "\n".join(out + ["No stack formed: questions 2 to 8 are not determinable.", ""])
-    for q in range(2, 9):
+        return "\n".join(out + [f"No stack formed: questions 2 to {max(QUESTIONS)} are not determinable.", ""])
+    for q in range(2, max(QUESTIONS) + 1):
         out += [f"## {q}. {QUESTIONS[q]}", ""]
         if q == 6:
             out += [f"Configs received from adoption until the stack had settled ({len(run.get('arrivals', []))} "
@@ -697,7 +808,16 @@ def report_settings(version, run, cfgs):
                     f"- request: `{json.dumps(step.get('request'))}`",
                     f"- answer: `{json.dumps(step.get('answer'))[:1500]}`",
                     f"- stored port overrides: `{json.dumps(step.get('stored'))}`",
-                    f"- switch stacks: `{json.dumps(step.get('switch_stacks'))[:1500]}`", ""]
+                    f"- switch stacks: `{json.dumps(step.get('switch_stacks'))[:None if q in LAG_QUESTIONS else 1500]}`",
+                    ""]
+            if q in LAG_QUESTIONS:
+                out += [f"- aggregation fields: `{json.dumps(step.get('lag_fields'))}`", ""]
+                out += block("system_cfg lines about aggregation", lag_lines(after))
+            if q == 13:
+                ports = "|".join(map(str, LAG_SETTING_PORTS))
+                out += [f"- VLAN index to id, by unit: `{json.dumps(vlan_indexes(after))}`", ""]
+                out += block("system_cfg lines of the groups' ports",
+                             [l for l in cfg_lines(after) if re.search(rf"\.port\.({ports})\.", l)])
             if q == 5:
                 out += [f"- VLAN index to id, by unit: `{json.dumps(vlan_indexes(after))}`", ""]
                 out += block("VLAN membership of ports 11 and 12",
