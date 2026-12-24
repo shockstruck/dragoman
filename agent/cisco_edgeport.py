@@ -119,13 +119,16 @@ def port_lines(p, idx, notes):
     return lines
 
 
-def egress_block(cfg, nports):
+def egress_block(cfg, nports, skip=frozenset()):
     """The "@egress" block: for every mapped port either its shaping policy or `no policy-map` for its name, so
     the block states the switch's policies outright and a limit that goes is removed without a record. IOS takes
     `no policy-map` for a missing map silently, and for a map in use it detaches it too; a map attached to a port
-    can be changed in place (proven on 16.12). The controller's off form is no key at all."""
+    can be changed in place (proven on 16.12). The controller's off form is no key at all. A port of `skip` is left
+    out altogether, so its policy stays."""
     out, notes = [], []
     for idx in range(1, nports + 1):
+        if idx in skip:
+            continue
         kbps = egress_kbps(cfg["ports"].get(idx, {}), idx, notes)
         if kbps is None:
             out.append(f"no policy-map {policy_name(idx)}")

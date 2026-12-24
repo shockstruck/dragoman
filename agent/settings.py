@@ -232,6 +232,10 @@ SPEC = [
     Setting("CISCO_PW", None, "cisco", None, "Its password. Keep it in an env file.", secret=True, required=True),
     Setting("CISCO_PORTS", None, "cisco", None,
             "Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`.", required=True),
+    Setting("CISCO_STACK", "0", "cisco", flag,
+            "`1` presents the stack members named in `CISCO_PORTS` as one UniFi switch stack, a unit per member, each "
+            "with its own port settings; aggregation is not translated (`docs/cisco.md`, \"Stacks\"; not proven on "
+            "hardware)."),
     Setting("CISCO_MGIG_PORTS", None, "cisco", None,
             "The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: "
             "reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware).", empty_ok=True),
@@ -386,6 +390,12 @@ def validate(env):
         except ValueError as exc:
             errors.append(f"CISCO_PORTS={env['CISCO_PORTS']!r}: {exc}; expected e.g. Gi1/0/1-24,Te1/1/3-4")
             ports = None
+        if ports and env.get("CISCO_STACK") == "1":
+            import cisco_stack
+            try:
+                cisco_stack.unit_sizes(ports)
+            except ValueError as exc:
+                errors.append(str(exc))
         if ports and env.get("CISCO_MGIG_PORTS"):
             try:
                 cisco.mgig_ports(env["CISCO_MGIG_PORTS"], ports)

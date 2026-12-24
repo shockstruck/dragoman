@@ -20,6 +20,8 @@ import json
 import logging
 import os
 
+import controller_api
+
 log = logging.getLogger("dragoman.seed")
 
 ALL = "all"   # a trunk that carries every VLAN
@@ -168,25 +170,28 @@ def edge_fields(fields, state, networks):
     return fields, None
 
 
-def merged(existing, seeds):
+def merged(existing, seeds, place=None):
     """The full port_overrides list with `seeds` ({port idx: fields}) written over the keys a seed owns; other
-    keys and other ports stay as they are. Returns (list, port idxs whose override changed)."""
-    by_idx = {}
+    keys and other ports stay as they are. Returns (list, port idxs whose override changed). `place` (a stack's) gives
+    (unit_id, port_idx) of a seed's port number: an override is then told apart by both, and written with both."""
+    by_port = {}
     for o in existing or []:
         try:
-            by_idx[int(o["port_idx"])] = dict(o)
+            by_port[(int(o.get("unit_id") or 0) if place else 0, int(o["port_idx"]))] = dict(o)
         except (KeyError, TypeError, ValueError):
             continue
     changed = []
-    for idx, fields in sorted(seeds.items()):
-        old = by_idx.get(idx, {"port_idx": idx})
+    for number, fields in sorted(seeds.items()):
+        unit, idx = place(number) if place else (0, number)
+        ident = {"port_idx": idx, "unit_id": unit} if place else {"port_idx": idx}
+        old = by_port.get((unit, idx), ident)
         new = {k: v for k, v in old.items() if k not in OWNED}
         new.update(fields)
-        new["port_idx"] = idx
+        new.update(ident)
         if new != old:
-            by_idx[idx] = new
-            changed.append(idx)
-    return [by_idx[i] for i in sorted(by_idx)], changed
+            by_port[(unit, idx)] = new
+            changed.append(number)
+    return [by_port[k] for k in sorted(by_port)], changed
 
 
 class Seeder:
@@ -196,10 +201,10 @@ class Seeder:
         self.c, self.mac = controller, mac.lower()
         self.written = {}   # what each port (and "device") was last seeded with: never written twice in a row
 
-    def seed(self, ports, device=None):
+    def seed(self, ports, device=None, place=None):
         """`ports` {port idx: port_state}, `device` {"name": ..., "stp_priority": ...} (only what differs). Returns
         (what was written, as words for the log; empty when the record already said it), notes for what could not
-        be expressed. Raises controller_api.APIError."""
+        be expressed. `place` is a stack's (merged()). Raises controller_api.APIError."""
         rec = self.c.device(self.mac)
         if rec is None:
             raise LookupError(f"the controller has no device {self.mac} on its site")
@@ -207,27 +212,34 @@ class Seeder:
             raise LookupError(f"device {self.mac} is not adopted in the controller yet")
         notes, seeds = [], {}
         nets = self.c.networks() if ports else {}
+        label = (lambda n: "%d/%d" % place(n)) if place else str
         for idx, state in sorted(ports.items()):
             fields, why = override(state, nets)
             if fields is None:
-                notes.append(f"port {idx}: {why}; not seeded (create the network, or set the port by hand)")
+                notes.append(f"port {label(idx)}: {why}; not seeded (create the network, or set the port by hand)")
             elif self.written.get(idx) == fields:
                 # Seeded with exactly this already and still different: the difference is one seeding cannot
                 # express (the notes say which). Writing it again would only make the controller send a new config.
                 continue
             else:
                 seeds[idx] = fields
-        overrides, changed = merged(rec.get("port_overrides"), seeds)
+        overrides, changed = merged(rec.get("port_overrides"), seeds, place)
         body, done = {}, []
         if changed:
             body["port_overrides"] = overrides
-            done.append(f"ports {','.join(map(str, changed))}")
+            done.append(f"ports {','.join(map(label, changed))}")
         for key, value in (device or {}).items():
             if value is not None and str(rec.get(key)) != str(value) and self.written.get(key) != value:
                 body[key] = value
                 done.append(f"{key} {value}")
         if body:
-            self.c.update_device(rec["_id"], body)
+            try:
+                self.c.update_device(rec["_id"], body)
+            except controller_api.APIError as exc:
+                # A stack's model may have an out-of-band port the agent does not claim (docs/protocol.md).
+                if not place or "api.err.OobPortNotSupported" not in str(exc):
+                    raise
+                self.c.update_device(rec["_id"], {**body, "oob_port_config": []})
         self.written.update(seeds)
         self.written.update({k: body[k] for k in (device or {}) if k in body})
         return done, notes
