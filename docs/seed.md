@@ -22,6 +22,9 @@ harmless (`cisco_seed.harmless`):
   aside), so nothing on that trunk loses its VLAN. UniFi's Allow All renders as the site's networks, while an IOS
   trunk allows all VLANs by default.
 
+A port of `CISCO_POE_PORTS` that the switch has at `power inline never` while the controller says auto is such a
+difference, so the agent does not power up a port switched off by hand: it seeds `off` (**not proven on hardware**).
+
 Anything else holds the config: nothing is sent, and the log says what the push would have changed, block by
 block (`first push: HOLDING ...`, once per distinct set of differences, and again as `STILL HOLDING` each hour).
 A held config is not reported as applied: the agent keeps the earlier cfgversion with `commit_errors` ("held: ..."),
@@ -55,7 +58,8 @@ of ports changed by hand, and skipped seeding the device name because the old co
 
 With API access to the controller, the agent writes the switch's own settings for what differs into the device's
 record, so the controller's next config describes the switch as it is and passes the hold. Only ports with a
-blocking difference are written, each with every field below; other keys of an override (PoE, 802.1X) are kept.
+blocking difference are written, each with every field below; other keys of an override (802.1X, and PoE on a port
+not in `CISCO_POE_PORTS`) are kept.
 
 | Setting | Meaning |
 |---|---|
@@ -82,6 +86,7 @@ were written and read back there on 2026-12-21 and are stored as sent):
 
 | Switch | Override |
 |---|---|
+| a port of `CISCO_POE_PORTS` at `power inline never` / not | `poe_mode: off` / `auto` (**not proven on hardware**) |
 | `description` | `name` (no description: the key is removed, so the controller's default name applies) |
 | access port in VLAN N | `forward: native`, `native_networkconf_id` (the network with VLAN N), `tagged_vlan_mgmt: block_all` |
 | trunk allowing all VLANs, or every network | `forward: all` (native VLAN 1) or `customize`, `tagged_vlan_mgmt: auto` |

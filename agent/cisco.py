@@ -50,6 +50,7 @@ import cisco_mgmt
 import cisco_objects
 import cisco_telemetry
 import cisco_cmd
+import cisco_poe
 import pin
 import cisco_portstate
 import lifecycle
@@ -81,17 +82,32 @@ def expand_ports(spec):
     return out
 
 
-def mgig_ports(spec, ports):
-    """CISCO_MGIG_PORTS as a set of names, each a TenGigabitEthernet port of `ports` (CISCO_PORTS)."""
+def _named(spec):
+    """The names of an optional port spec; [] when it is unset."""
     named = []
     for part in spec.split(",") if spec else ():
         expanded = expand_ports(part)
         if not expanded:
             raise ValueError(f"bad port spec {part!r}: the range runs backwards")
         named += expanded
+    return named
+
+
+def mgig_ports(spec, ports):
+    """CISCO_MGIG_PORTS as a set of names, each a TenGigabitEthernet port of `ports` (CISCO_PORTS)."""
+    named = _named(spec)
     for name in named:
         if not name.startswith("TenGigabitEthernet"):
             raise ValueError(f"{name} is not a TenGigabitEthernet port")
+        if name not in ports:
+            raise ValueError(f"{name} is not in CISCO_PORTS")
+    return frozenset(named)
+
+
+def poe_port_names(spec, ports):
+    """CISCO_POE_PORTS as a set of names, each a port of `ports` (CISCO_PORTS)."""
+    named = _named(spec)
+    for name in named:
         if name not in ports:
             raise ValueError(f"{name} is not in CISCO_PORTS")
     return frozenset(named)
@@ -194,7 +210,8 @@ WITHHELD_PORT_KEYS = {"lldp-med": ("lldpmed.opmode", "lldpmed.topology_notify", 
 
 
 def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, blocked=None, own_macs=frozenset(),
-           radius=(None, None), features=None, keep_open=(), hand_svis=frozenset(), hand_routing=False):
+           radius=(None, None), features=None, keep_open=(), hand_svis=frozenset(), hand_routing=False,
+           poe=frozenset()):
     """Desired IOS config as blocks: "global" (sent line by line), "@stp", "@egress" and "@dot1x" (global blocks
     sent whole when they change), one block per mapped interface, a "Port-channelN" block per aggregation, "late"
     (global lines sent after the interfaces), "monitor" (SPAN lines) and the set blocks "mrouter" and "blocked"
@@ -206,7 +223,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
     CISCO_RADIUS_SOURCE). `features` is what the backend claims (None: all): the translator of an optional feature
     the operator withholds is skipped, and its blocks left out, so nothing is written or removed for it.
     `keep_open` (the management addresses of a switch managed in band), `hand_svis` and `hand_routing` (an SVI or
-    `ip routing` the agent did not make) come from the running config (cisco_mgmt.py). Returns (blocks, notes);
+    `ip routing` the agent did not make) come from the running config (cisco_mgmt.py). `poe` names the ports whose
+    PoE the controller sets (CISCO_POE_PORTS, cisco_poe.py). Returns (blocks, notes);
     commands() turns two of these into the IOS commands between them."""
     out, notes = {}, list(cfg.get("notes", []))
     claimed = (lambda name: True) if features is None else features.__contains__
@@ -291,6 +309,8 @@ def render(cfg, port_names, stp_mode="rapid-pvst", uplink=None, softmax=None, bl
                 lines += ["speed auto", "duplex auto"]
         elif p.get("autoneg") == "disabled" and p.get("speed"):
             notes.append(f"port {idx}: speed {p['speed']} not translated on {ifname}; the switch's setting is left alone")
+        if ifname in poe:
+            lines += cisco_poe.port_lines(p, idx, ifname, notes)
         pl, pn = policy.port_lines(p, idx, native, tagged)
         lines += pl + edgeport.port_lines(p, idx, notes) + cisco_acl.port_lines(acl_block)
         notes += pn
@@ -376,6 +396,8 @@ def commands(desired, applied):
     for ifname in sorted(blocks, key=lambda b: not lagmirror.is_channel(b)):
         lines = desired[ifname]
         if lines != applied.get(ifname):
+            # A PoE mode line the port already has is not typed again: a hand-made one stays untouched.
+            lines = [l for l in lines if not (cisco_poe.MODE_RE.fullmatch(l) and l in applied.get(ifname, []))]
             lines = lagmirror.leaving_lines(applied.get(ifname), lines)
             cmds += [f"interface {ifname}"] + [f" {l}" for l in lines] + [" exit"]
     cmds += objects_late
@@ -467,6 +489,8 @@ class CiscoBackend(Backend):
         self.password = os.environ["CISCO_PW"]
         self.ports = expand_ports(os.environ["CISCO_PORTS"])
         self.mgig = mgig_ports(os.environ.get("CISCO_MGIG_PORTS", ""), self.ports)
+        self.poe = poe_port_names(os.environ.get("CISCO_POE_PORTS", ""), self.ports)
+        self._poe, self._poe_available, self._poe_failed = {}, {}, False   # the last `show power inline`
         self.apply_enabled = os.environ.get("CISCO_APPLY", "0") == "1"
         self.require_uplink = os.environ.get("CISCO_REQUIRE_UPLINK", "1") == "1"
         self.uplink = int(os.environ.get("CISCO_UPLINK", "0") or 0) or None   # UniFi port number, or None
@@ -509,7 +533,8 @@ class CiscoBackend(Backend):
         self._psu = {}
         self.portstate = cisco_portstate.PortState()
         self.tel = cisco_telemetry.Telemetry(self.rc)
-        self.cmd = cisco_cmd.Commands(self)   # locate, power-cycle, reload, console
+        # locate, power-cycle, reload, console
+        self.cmd = cisco_cmd.Commands(self, os.path.join(state_dir, "cisco-powercycle.json"))
         self.first = seed.FirstPush(state_dir, os.path.exists(self.applied_file))
         api = controller_api.Controller.from_env()
         self.seeder = seed.Seeder(api, mac) if api and mac else None
@@ -647,8 +672,8 @@ class CiscoBackend(Backend):
 
     def _stp_ports(self):
         """The once-a-minute read: per-port spanning-tree state (the oper model if the switch fills it in, else
-        `show spanning-tree`) and, in the same SSH session, the port alerts and channel state (cisco_portstate.py).
-        A failed read keeps the last one."""
+        `show spanning-tree`) and, in the same SSH session, the port alerts and channel state (cisco_portstate.py)
+        and, with PoE ports, their power (cisco_poe.py). A failed read keeps the last one."""
         if time.time() - self._stp_t < 60:
             return self._stp
         self._stp_t = time.time()
@@ -657,6 +682,7 @@ class CiscoBackend(Backend):
         except (OSError, ValueError):   # 404, or 204 with no body: the model is empty on this platform
             oper = {}
         cmds = ([] if oper else ["show spanning-tree"]) + cisco_portstate.SHOWS + [dot1x.SESSIONS]
+        cmds += [cisco_poe.SHOW] if self.poe else []
         try:
             outputs = dict(zip(cmds, asyncio.run(self._show(cmds))))
         except Exception as exc:
@@ -667,10 +693,31 @@ class CiscoBackend(Backend):
         elif "show spanning-tree" in outputs:
             self._stp = cisco_stp.parse_show(outputs["show spanning-tree"])
         self.portstate.update(outputs)
+        if cisco_poe.SHOW in outputs:
+            self._read_poe(outputs[cisco_poe.SHOW])
         if not cisco_portstate.refused(outputs.get(dot1x.SESSIONS)):
             self._auth = {cisco_portstate.long_name(k): v
                           for k, v in dot1x.parse_sessions(outputs[dot1x.SESSIONS]).items()}
         return self._stp
+
+    def _read_poe(self, text):
+        read = cisco_poe.parse_inline(text)
+        if read:
+            self._poe, self._poe_available = read
+        elif not self._poe_failed:
+            log.info("`%s` on %s could not be read; keeping the last PoE reading", cisco_poe.SHOW, self.host)
+        self._poe_failed = not read
+
+    # --- PoE (backend.Backend's hooks) ---
+    def poe_ports(self):
+        return {idx: cisco_poe.CAPS for idx, name in enumerate(self.ports, start=1) if name in self.poe}
+
+    def poe_budget(self):
+        return cisco_poe.budget(self._poe_available, cisco_cmd.members(self.poe))
+
+    def poe_status(self):
+        return {idx: cisco_poe.status(self._poe[name]) for idx, name in enumerate(self.ports, start=1)
+                if name in self.poe and name in self._poe}
 
     def _dot1x_fields(self, idx, name, applied):
         """dot1x_mode / dot1x_status of a port, from the controller's config, the lines applied to the port and the
@@ -801,7 +848,7 @@ class CiscoBackend(Backend):
                          "are on the switch until they can")
                 blocked, own = None, frozenset()
         return render(parse_cfg(system_cfg), self.ports, self.stp_mode, self.uplink, self.softmax, blocked, own,
-                      self.radius, features, keep_open, *self._hand)
+                      self.radius, features, keep_open, *self._hand, poe=self.poe)
 
     def _own_macs(self):
         """The MAC addresses of the switch's own interfaces (ports, VLAN interfaces, management), as IOS writes them;
@@ -880,6 +927,10 @@ class CiscoBackend(Backend):
             log.info("translator: cannot read the running config of %s (%s)", self.host, exc)
         if running is not None and self._rendered_mgmt is None and self._cfg:
             desired = self._render(self._cfg)[0]   # rendered before the switch could be read: now it is known
+        if running is not None:
+            desired, notes = self._settle_poe(desired, running, self._applied() if record is None else record)
+            for n in notes:
+                log.info("translator: %s", n)
         if self.first.held:
             return self._held(desired, running, vlans)
         if record is None:
@@ -905,6 +956,17 @@ class CiscoBackend(Backend):
         if not self.apply_enabled:
             return True
         return self._send(desired, cmds, base)
+
+    def _settle_poe(self, desired, running, record):
+        """cisco_poe.settle() against the running config; a port the controller turns off is no longer restored."""
+        if not self.poe:
+            return desired, []
+        held = self.first.held   # a held push seeds `off` instead of skipping the port
+        if not held:
+            for name in [n for n in self.cmd.restoring if cisco_poe.NEVER in desired.get(n, [])]:
+                self.cmd.restored(name)
+        sections = drift.parse_running(running)[1]
+        return cisco_poe.settle(desired, sections, record, self.cmd.restoring, self.poe, guard=not held)
 
     def _held(self, desired, running, vlans):
         """The first config after an adoption: applied only when every difference from the running config is
@@ -933,7 +995,7 @@ class CiscoBackend(Backend):
             # (VLANs, port-channels and SPAN sessions it made) that the check above never saw.
             return self._reconcile(desired, (running, vlans), record={})
         named = any(l.startswith("hostname ") for l in desired["global"])
-        ports, device, notes = cisco_seed.plan(bad, running, self.ports, self.stp_mode, named)
+        ports, device, notes = cisco_seed.plan(bad, running, self.ports, self.stp_mode, named, self.poe)
         seen = sorted((k, tuple(v)) for k, v in bad.items())
         if seen != self._held_seen or self._held_t - self._held_logged >= HELD_RELOG:
             again = seen == self._held_seen
@@ -1017,6 +1079,8 @@ class CiscoBackend(Backend):
             for e in r.errors(ios_error):
                 log.info("IOS: %s  <- %s", e, r.cmd.strip())
         self._write_record(drift.merge_record(desired, base, failed))
+        if self.poe:
+            self._stp_t = 0   # the push may have changed a port's PoE: read it at the next inform
         if failed:
             log.info("translator: IOS refused lines in %s; those blocks are sent again next time",
                      ", ".join(sorted(failed)))
@@ -1044,7 +1108,7 @@ class CiscoBackend(Backend):
         if self.first.held:
             return
         running, vlans = self._read_running()   # first: it may change how the config renders (cisco_mgmt.py)
-        desired, _ = self._render(self._cfg)
+        desired = self._settle_poe(self._render(self._cfg)[0], running, self._applied())[0]
         found = drift.diff(desired, running, vlans)
         sections = drift.parse_running(running)[1]
         fresh, stuck = self.repairs.filter(desired, found)

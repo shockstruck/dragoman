@@ -34,7 +34,7 @@ The uplink is `CISCO_UPLINK`, or else the up port with the most learned MACs.
 | `sfp_temperature`, `sfp_txpower`, `sfp_rxpower`, `sfp_current` | same, `internal-temp`, `output-power/instant`, `input-power/instant`, `laser-bias-current/instant` | Left out when all four read 0.0, which is what the DAC reports (`show interfaces transceiver detail`: "Diagnostic Monitoring is not implemented"). **Not proven:** no optic with DOM was at hand, so the units (dBm, mA) are the CLI's, and the model has no supply voltage (`sfp_voltage` is never sent) |
 | `general_temperature`, `has_temperature`, `overheating` | `Cisco-IOS-XE-environment-oper:environment-sensors` (cached 30 s) | The hotter of the inlet and outlet air sensors (32 C against 22 C inlet and 39 C ASIC hotspot on the 24T). `overheating` is any temperature sensor RED. The hotspot has its own limits (yellow 105 C) and is not shown as the temperature |
 | `has_fan` | same, sensors named `FAN - ...` | Present on both. `fan_level` is not sent: the 3850 reports no fan speed (environment-oper has state `Normal` only; platform-oper's fan `speed` property reads `0C` and so does every power-supply property), so no number is invented. Fan state changes are not forwarded: UniFi's inform has no field for a failed fan |
-| `total_max_power` | none | 0, `backend.poe_budget()`: the tested Catalysts have no PoE, and a supply rating is not a PoE budget |
+| `total_max_power` | with `CISCO_POE_PORTS`, `show power inline` (SSH) | `backend.poe_budget()` (PoE, below); without the setting 0: a supply rating is not a PoE budget |
 
 ### Multigigabit ports
 
@@ -141,10 +141,63 @@ agent pushes it again after 30 s, then 60, 120, ... up to 10 minutes (`docs/prot
 | Switch ACL rules (IPv4) | the access list `UNIFI-ACL` on every mapped port and port-channel, inbound (Switch ACL rules, below) |
 | (always) | `lldp run`; `switchport nonegotiate` on every port (no DTP toward UniFi switches) |
 
-PoE lines (`poe=…`) are ignored: the tested Catalysts have none, so a PoE-powered UniFi switch cannot sit behind
-one of their ports. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
+PoE lines (`poe=…`) are translated only for the ports of `CISCO_POE_PORTS` (PoE, below); without the setting they
+are ignored and no `power inline` line is written. Logged, not translated yet: DHCP guard server addresses (IOS trusts ports, not servers;
 snooping with the uplink trusted is the nearest match), MAC ACL rules and QoS profiles (neither is claimed; below)
 and the IGMP settings listed under Multicast.
+
+### PoE
+
+**Not proven on hardware:** neither tested Catalyst has PoE. The commands and the `show power inline` layout are
+from Cisco's Catalyst 3850 command reference (IOS-XE 16.12) and have only run against a fake IOS.
+
+`CISCO_POE_PORTS` names the ports that supply PoE, in the same form as `CISCO_PORTS`, each of them in it:
+
+    CISCO_PORTS=Gi1/0/1-36,Te1/0/37-48,Te1/1/1-4
+    CISCO_POE_PORTS=Gi1/0/1-36,Te1/0/37-48
+
+Unset (the default) the backend reports no PoE and writes no `power inline` line. Name only ports that have PoE:
+the controller offers its PoE settings on every port named. To UniFi each is an 802.3af/at port (`poe_caps` 3).
+Cisco's UPOE (60 W) is not 802.3bt, so no bt bit is claimed.
+
+**Read** once a minute, in the SSH session that reads spanning tree, and again after a push:
+
+| Inform field | From `show power inline` |
+|---|---|
+| `poe_mode` | Admin `off` is off; `auto` and `static` are auto |
+| `poe_enable`, `poe_good` | Oper `on` (not `off`, `faulty` or `power-deny`) |
+| `poe_class` | Class; `Unknown` for `n/a` |
+| `poe_power`, `poe_power_used` | Power, while Oper is `on`: the watts IOS **allocates** to the device, not a measured draw |
+| `total_max_power` | Available, added up over the stack members that hold a port of `CISCO_POE_PORTS` |
+
+The command gives no voltage or current, so `poe_voltage` and `poe_current` are not sent. A read that fails or that
+IOS refuses keeps the last answer.
+
+**Write**, in the port's own block, so dry run, retries and drift checks apply as to other port settings:
+
+| UniFi PoE mode | IOS |
+|---|---|
+| Off | `power inline never` |
+| PoE+ (auto) | `power inline auto` |
+| Passive 24 V, passthrough | refused and logged; the port is left as it was |
+
+- A hand-made `power inline static` line, or `auto` with a limit (`max`), already is UniFi's auto and is not
+  rewritten. Off replaces it, and auto after that writes plain `power inline auto`.
+- IOS leaves the default out of the running config: a port with no line is auto.
+- A port the switch has at `never` while the controller says auto holds the first push after an adoption, and `off`
+  is seeded into the controller (`docs/seed.md`).
+- After that first push too: a port at `never` that the agent never wrote a PoE line for (PoE ports added to an
+  agent that was already applying) stays off, with a note in the log. Set it to Off in UniFi, or turn it on at the
+  switch. A hand change on a port the agent has set is put back.
+- Removing a port from `CISCO_POE_PORTS` leaves its line as it is.
+
+**Power-cycle** of a port of `CISCO_POE_PORTS`: the agent reads the port's line, sends `power inline never`, waits
+`CISCO_POWERCYCLE_PAUSE` seconds and puts back exactly that line (`power inline auto` when there was none), off and
+on each in its own session. Refused on the uplink, on a port whose PoE is off, before the port table and PoE state
+have been read, and with `CISCO_APPLY=0`. The line is written to `cisco-powercycle.json` in the state directory
+before the power goes off. If it cannot be put back (three attempts), the agent logs `PORT MAY BE WITHOUT POWER`
+and tries again every minute, after a restart too, and the next push or drift check restores the same line. Turning
+the port Off in UniFi ends the retries.
 
 ### Withheld features
 
@@ -774,12 +827,12 @@ messages"):
 | Controller | Catalyst |
 |---|---|
 | Locate on / off | `hw-module beacon on switch N` / `... off switch N` in config mode, for each stack member that holds a mapped port. Not part of the running config, so nothing to undo. `show beacon all` reads the state; the 3850-24T answers `NOT SUPPORTED` (no beacon LED), and the agent then only logs |
-| PoE power-cycle | the port is a whole number from 1 to the number of mapped ports, as an integer or ASCII digits (0, negatives, booleans, fractions and other digits are refused and logged, like an unmapped port); the controller sends it only for a port that reports PoE: presented as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on these switches, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
+| PoE power-cycle | a port of `CISCO_POE_PORTS` has its power cycled (PoE, above). For any other port: the port is a whole number from 1 to the number of mapped ports, as an integer or ASCII digits (0, negatives, booleans, fractions and other digits are refused and logged, like an unmapped port); the controller sends it only for a port that reports PoE: presented as a USW Pro Aggregation, the lab controller refuses it with `api.err.InvalidTargetPort` and nothing reaches the agent. If it arrives: no PoE on that port, logged. With `CISCO_POWERCYCLE_BOUNCE=1` the link is bounced instead: `shutdown`, `CISCO_POWERCYCLE_PAUSE` seconds (default 5), `no shutdown`, each in its own session so a dropped session cannot leave the port down. Never on the uplink (`CISCO_UPLINK`, or the detected one; a channel's MACs count for its lowest member), a port that is already shut down, or before the first port table read, when the uplink is not known yet |
 | Restart | logged. With `CISCO_ALLOW_RELOAD=1`: `reload`, answering `no` to "System configuration has been modified. Save?" and Enter to `[confirm]`; once RESTCONF answers, the agent compares the controller's config with what the switch runs and pushes the difference |
 | Re-enable an err-disabled port (`port-recovery`, `port`) | only if `show interfaces status err-disabled` lists the port at that moment: `shutdown`, `no shutdown`, then the list is read again and the result logged; the port's state is read again at the next inform. Runs whatever `CISCO_APPLY` says, like locate. The controller sends it only in the case described under Alerts |
 | Reset stats (`clear-counters` with `port`, `clear-all-counters`) | `clear counters <port>` / `clear counters`, answering `[confirm]` with Enter. The RESTCONF counters follow at once (in-octets 0 on the next read) |
 | Cable test | none: no UniFi controller sends one (`docs/protocol.md`, "One-off messages"), so the 3850's TDR is not wired up. For a later controller: `test cable-diagnostics tdr interface <port>` starts it and `show cable-diagnostics tdr interface <port>` reads the result (per pair: length, status), on copper ports only. On the 12XS (SFP+ only) the show answers `% TDR test was never run on Te2/0/1`; the test itself was not run, and never on the 24T, which carries live traffic |
-| PoE modes, budget, readings | none: neither tested Catalyst has PoE. The backend names no PoE port (`backend.poe_ports()` is empty), so every port reports `port_poe: false` and `total_max_power` is 0, the controller sends no `switch.port.N.poe` line and offers no PoE mode or power cycle |
+| PoE modes, budget, readings | with `CISCO_POE_PORTS`, PoE above (**not proven on hardware**). Without it the backend names no PoE port (`backend.poe_ports()` is empty), so every port reports `port_poe: false` and `total_max_power` is 0, the controller sends no `switch.port.N.poe` line and offers no PoE mode or power cycle |
 | SSH console (`DEVICE_CONSOLE=1` only) | the Catalyst's CLI through the agent, behind a banner that says what it is, with the agent's Catalyst account. Not the controller's debug console, which is a WebRTC session (`build-ssh-session`) the agent does not offer: off by default |
 
 On the 3850 `hw-module beacon` exists only in config mode (exec-mode `hw-module` has no `beacon`), and takes

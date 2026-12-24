@@ -60,6 +60,7 @@ FAMILIES = [
     (r"qos queue-softmax-multiplier", r"\d+", "100"),
     (r"switchport voice vlan", r"\S+", None),
     (r"keepalive", r"\d+", None),   # the running config is annotated with a port's default (cisco_edgeport.py)
+    (r"power inline", r"never|(?:auto|static)(?: max \d+)?", "auto"),   # cisco_poe.py
 ]
 VLAN_FAMILIES = {"switchport trunk allowed vlan", "ip dhcp snooping vlan"}   # values compared as VLAN sets
 _FAM = [(re.compile(rf"(?P<key>{k})(?: (?P<val>{v}))?"), d) for k, v, d in FAMILIES]

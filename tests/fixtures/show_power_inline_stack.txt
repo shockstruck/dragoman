@@ -1,0 +1,14 @@
+Module   Available     Used     Remaining
+          (Watts)     (Watts)    (Watts)
+------   ---------   --------   ---------
+1          1440.0       55.4      1384.6
+2           720.0       60.0       660.0
+Interface Admin  Oper       Power   Device              Class Max
+                            (Watts)
+--------- ------ ---------- ------- ------------------- ----- ----
+Gi1/0/1   auto   on         15.4    Ieee PD             3     30.0
+Gi1/0/2   auto   off        0.0     n/a                 n/a   30.0
+Gi1/0/3   off    off        0.0     n/a                 n/a   30.0
+Gi1/0/4   auto   faulty     0.0     n/a                 n/a   30.0
+Te2/0/47  auto   power-deny 4.0     n/a                 n/a   60.0
+Te2/0/48  static on         60.0    Ieee PD             4     60.0
