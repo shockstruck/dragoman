@@ -29,6 +29,9 @@ with `CISCO_APPLY=0`), then adopt each device in the controller.
 controller's current config (`system_cfg.txt`, whole: it holds the device login hash and any RADIUS secret, and the
 agent applies it again at start), the record of the last push (`cisco-applied.json`, which holds the RADIUS key
 too), the message log, the switch's pinned certificate and host key, the SSH server's host keys and the heartbeat.
+With `CISCO_POE_PORTS`, `cisco-powercycle.json` names a port whose power a power-cycle has not yet put back; the agent
+restores it after a restart, so losing the volume then leaves the port off (`docs/cisco.md`, "PoE"; **not proven on
+hardware**).
 Every file is mode 0600 and the agent creates the directory 0700. Back it up as a secret. A `state.json` that
 cannot be read stops the agent with a message saying so, rather than starting it unadopted; deleting the file
 forgets the adoption. It does not grow: the message log (`messages.jsonl`, secrets
@@ -173,6 +176,7 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_PW` | required | cisco | Its password. Keep it in an env file. |
 | `CISCO_PORTS` | required | cisco | Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`. |
 | `CISCO_MGIG_PORTS` | unset | cisco | The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware). |
+| `CISCO_POE_PORTS` | unset | cisco | The ports of `CISCO_PORTS` that supply PoE, e.g. `Gi1/0/1-36,Te1/0/37-48`: the controller then turns their power on and off, power-cycles them and shows the watts IOS allocates to them. Unset: no PoE is reported and no `power inline` line is written (`docs/cisco.md`, "PoE"; not proven on hardware). |
 | `CISCO_APPLY` | `0` | cisco | `1` applies the translated config; `0` only logs the commands it would send. |
 | `CISCO_SAVE` | `0` | cisco | `1` runs `write memory` after every push IOS took without an error; `0` changes the running config only. |
 | `CISCO_UPLINK` | unset | cisco | UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs). DHCP snooping trusts only this port (or its port-channel) and stays off without it; 802.1X is not claimed without it (it never closes the uplink). Never power-cycled. |
@@ -186,7 +190,7 @@ the two differ or when the code reads a variable that is not in it.
 | `CISCO_REPIN` | `0` | cisco | `1` replaces the pinned TLS certificate and SSH host key with what the switch presents next, once per start (after replacing or resetting a switch); unset it afterwards. |
 | `CISCO_ALLOW_RELOAD` | `0` | cisco | `1` lets the controller's Restart reload the switch. |
 | `CISCO_POWERCYCLE_BOUNCE` | `0` | cisco | `1` turns a PoE power-cycle into a link bounce on a switch without PoE. |
-| `CISCO_POWERCYCLE_PAUSE` | `5` | cisco | Seconds the bounced port stays down. |
+| `CISCO_POWERCYCLE_PAUSE` | `5` | cisco | Seconds a power-cycled port of `CISCO_POE_PORTS` stays without power, or a bounced port stays down. |
 | `ROUTEROS_HOST` | required | routeros | The switch's management address. |
 | `ROUTEROS_PORT` | `443` | routeros | The port of its HTTPS service (`www-ssl`). |
 | `ROUTEROS_USER` | required | routeros | Its login (`docs/routeros.md` has the group it needs). |

@@ -231,6 +231,11 @@ SPEC = [
     Setting("CISCO_MGIG_PORTS", None, "cisco", None,
             "The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: "
             "reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware).", empty_ok=True),
+    Setting("CISCO_POE_PORTS", None, "cisco", None,
+            "The ports of `CISCO_PORTS` that supply PoE, e.g. `Gi1/0/1-36,Te1/0/37-48`: the controller then turns "
+            "their power on and off, power-cycles them and shows the watts IOS allocates to them. Unset: no PoE is "
+            "reported and no `power inline` line is written (`docs/cisco.md`, \"PoE\"; not proven on hardware).",
+            empty_ok=True),
     Setting("CISCO_APPLY", "0", "cisco", flag,
             "`1` applies the translated config; `0` only logs the commands it would send."),
     Setting("CISCO_SAVE", "0", "cisco", flag,
@@ -268,7 +273,8 @@ SPEC = [
     Setting("CISCO_ALLOW_RELOAD", "0", "cisco", flag, "`1` lets the controller's Restart reload the switch."),
     Setting("CISCO_POWERCYCLE_BOUNCE", "0", "cisco", flag,
             "`1` turns a PoE power-cycle into a link bounce on a switch without PoE."),
-    Setting("CISCO_POWERCYCLE_PAUSE", "5", "cisco", number(0), "Seconds the bounced port stays down."),
+    Setting("CISCO_POWERCYCLE_PAUSE", "5", "cisco", number(0),
+            "Seconds a power-cycled port of `CISCO_POE_PORTS` stays without power, or a bounced port stays down."),
     # MikroTik backend
     Setting("ROUTEROS_HOST", None, "routeros", host, "The switch's management address.", required=True),
     Setting("ROUTEROS_PORT", "443", "routeros", integer(1, 65535), "The port of its HTTPS service (`www-ssl`)."),
@@ -381,6 +387,11 @@ def validate(env):
                 cisco.mgig_ports(env["CISCO_MGIG_PORTS"], ports)
             except ValueError as exc:
                 errors.append(f"CISCO_MGIG_PORTS={env['CISCO_MGIG_PORTS']!r}: {exc}")
+        if ports and env.get("CISCO_POE_PORTS"):
+            try:
+                cisco.poe_port_names(env["CISCO_POE_PORTS"], ports)
+            except ValueError as exc:
+                errors.append(f"CISCO_POE_PORTS={env['CISCO_POE_PORTS']!r}: {exc}")
         uplink = env.get("CISCO_UPLINK")
         if ports and uplink and int(uplink) > len(ports):
             errors.append(f"CISCO_UPLINK={uplink}: not a port in CISCO_PORTS (1-{len(ports)})")

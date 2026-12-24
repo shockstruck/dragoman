@@ -3,9 +3,11 @@
   set-locate / unset-locate  hw-module beacon on|off switch N (a config-mode command that is not saved), for each
                              stack member in CISCO_PORTS; a member whose "show beacon all" reads NOT SUPPORTED
                              (the older 3850-24T) is only logged.
-  power-cycle on a port      the tested Catalysts have no PoE. With CISCO_POWERCYCLE_BOUNCE=1 the link is bounced
-                             instead: shutdown, CISCO_POWERCYCLE_PAUSE seconds (default 5), no shutdown. Never on
-                             the uplink or a port that is already shut down.
+  power-cycle on a port      on a port of CISCO_POE_PORTS: `power inline never`, CISCO_POWERCYCLE_PAUSE seconds
+                             (default 5), then the line the port had. Never on the uplink or a port whose PoE is off.
+                             On any other port nothing is powered: with CISCO_POWERCYCLE_BOUNCE=1 the link is bounced
+                             instead (shutdown, the same pause, no shutdown), never on the uplink or a port that is
+                             already shut down.
   port-recovery on a port    the UI's Re-enable for a port held by BPDU guard or loop protection: shutdown and
                              no shutdown, only if IOS shows the port err-disabled right then (a working port is
                              never bounced). Run whatever CISCO_APPLY says, like locate: it is an operator's action.
@@ -19,6 +21,7 @@
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -26,6 +29,7 @@ import time
 
 import asyncssh
 
+import cisco_poe
 import cisco_portstate
 from cisco_dot1x import mask
 from cisco_num import ascii_int
@@ -121,7 +125,7 @@ class Commands:
     """Hooked into CiscoBackend: command(), reboot(), tick() and console(). command() runs backend.dispatch(),
     which calls the hooks below (locate, power_cycle, port_recovery, clear_counters) and logs the rest."""
 
-    def __init__(self, backend):
+    def __init__(self, backend, restore_file=None):
         self.b = backend
         self.allow_reload = os.environ.get("CISCO_ALLOW_RELOAD", "0") == "1"
         self.bounce = os.environ.get("CISCO_POWERCYCLE_BOUNCE", "0") == "1"
@@ -130,6 +134,11 @@ class Commands:
         self.reapply_at = None    # after our own reload: when to look for the switch again
         self.reloaded_at = None   # when the agent itself last reloaded the switch
         self.ssh_port = 22        # the tests point this at a fake IOS
+        # Ports a PoE power-cycle turned off and has not confirmed on again, {name: the line it had}. Kept on disk
+        # from before the power goes off, so a restart in between still restores it.
+        self.restore_file = restore_file
+        self.restoring = self._load_restoring()
+        self.restore_at, self.restore_every, self.restore_pause = 0, 60, 5
 
     def ios(self):
         return IOS(self.b.host, self.b.user, self.b.password, self.b.pins, self.ssh_port)
@@ -165,6 +174,9 @@ class Commands:
             log.info("power-cycle: no port %r in the port map", port)
             return
         ifname = self.b.ports[n - 1]
+        if ifname in getattr(self.b, "poe", ()):
+            self._cycle_poe(port, n, ifname)
+            return
         if not self.bounce:
             log.info("power-cycle port %s (%s): no PoE on this switch; CISCO_POWERCYCLE_BOUNCE=1 bounces the link "
                      "instead", port, ifname)
@@ -203,6 +215,103 @@ class Commands:
                 log.info("power-cycle %s: no shutdown failed (%s), attempt %d", ifname, exc, attempt)
             await asyncio.sleep(5)
         log.info("power-cycle %s: PORT LEFT SHUT DOWN; run 'no shutdown' on it by hand", ifname)
+
+    def _cycle_poe(self, port, n, ifname):
+        row = next((r for r in self.b._rows or [] if r["port_idx"] == n), None)
+        status = self.b.poe_status().get(n)
+        why = ("CISCO_APPLY=0: the agent changes nothing on the switch" if not self.b.apply_enabled else
+               "power from the last power-cycle is still being restored" if ifname in self.restoring else
+               "the port table and PoE state have not been read yet" if row is None or status is None else
+               "it is the uplink" if row["is_uplink"] or n == self.b.uplink else
+               "PoE is off there" if status["poe_mode"] == "off" else None)
+        if why:
+            log.info("power-cycle port %s (%s): refused, %s", port, ifname, why)
+            return
+        asyncio.run(self._cycle(ifname))
+        self.b._stp_t = 0   # read the port's power again at the next inform
+
+    async def _cycle(self, ifname):
+        try:
+            async with self.ios() as ios:
+                line = cisco_poe.running_line(await ios.run(f"show running-config interface {ifname}"), ifname)
+                if line is None or line == cisco_poe.NEVER:
+                    log.info("power-cycle %s: refused, %s", ifname,
+                             "its running config could not be read" if line is None else "PoE is off there")
+                    return
+                self._save_restoring({**self.restoring, ifname: line})   # before the power goes off
+                errors = ios_errors(await ios.config([f"interface {ifname}", cisco_poe.NEVER]))
+                if errors:
+                    log.info("power-cycle %s: IOS: %s", ifname, "; ".join(errors))
+        except Exception as exc:
+            if ifname not in self.restoring:
+                raise   # nothing was turned off
+            # IOS may have taken the line before the session dropped: restore either way.
+            log.info("power-cycle %s: session failed (%s); restoring the port", ifname, exc)
+        log.info("power-cycle %s: power off for %g s", ifname, self.pause)
+        await asyncio.sleep(self.pause)
+        for attempt in (1, 2, 3):
+            if await self._restore(ifname):
+                return
+            if attempt < 3:
+                await asyncio.sleep(self.restore_pause)
+        self.restore_at = time.time() + self.restore_every
+        log.info("power-cycle %s: PORT MAY BE WITHOUT POWER; tried again every %g s. By hand: '%s' on it", ifname,
+                 self.restore_every, self.restoring[ifname])
+
+    async def _restore(self, ifname, check=False):
+        """Put the port's line back; True once the port has power again. With `check` (a later retry), a port that
+        is no longer at `never` is left as it is."""
+        line = self.restoring[ifname]
+        try:
+            async with self.ios() as ios:
+                if check:
+                    now = cisco_poe.running_line(await ios.run(f"show running-config interface {ifname}"), ifname)
+                    if now is None:
+                        log.info("power-cycle %s: its running config could not be read", ifname)
+                        return False
+                    if now != cisco_poe.NEVER:
+                        log.info("power-cycle %s: PoE is on again (%s)", ifname, now)
+                        self.restored(ifname)
+                        return True
+                errors = ios_errors(await ios.config([f"interface {ifname}", line]))
+        except Exception as exc:
+            log.info("power-cycle %s: restoring '%s' failed (%s)", ifname, line, exc)
+            return False
+        if errors:
+            log.info("power-cycle %s: IOS: %s", ifname, "; ".join(errors))
+            return False
+        log.info("power-cycle %s: power restored ('%s')", ifname, line)
+        self.restored(ifname)
+        return True
+
+    def restored(self, ifname):
+        """The port needs no restoring any more."""
+        self._save_restoring({n: l for n, l in self.restoring.items() if n != ifname})
+
+    def _load_restoring(self):
+        if not self.restore_file:
+            return {}
+        try:
+            with open(self.restore_file) as fh:
+                saved = json.load(fh)
+            # These lines are typed on the switch: nothing but a PoE mode line on a port name.
+            return {n: l for n, l in saved.items()
+                    if re.fullmatch(r"[A-Za-z]+\d+/\d+/\d+", n) and cisco_poe.MODE_RE.fullmatch(l)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            log.info("%s unreadable (%s): check by hand that no PoE port was left off", self.restore_file, exc)
+            return {}
+
+    def _save_restoring(self, restoring):
+        if not self.restore_file:
+            self.restoring = restoring
+            return
+        tmp = self.restore_file + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(restoring, fh)
+        os.replace(tmp, self.restore_file)
+        self.restoring = restoring
 
     def _port_no(self, port):
         """The UniFi port number as an int when it is one in the port map, else None."""
@@ -300,6 +409,13 @@ class Commands:
                     return False
 
     def tick(self):
+        if self.restoring and time.time() >= self.restore_at:
+            self.restore_at = time.time() + self.restore_every
+            for ifname in list(self.restoring):
+                try:
+                    asyncio.run(self._restore(ifname, check=True))
+                except Exception as exc:   # tick() must not raise
+                    log.info("power-cycle %s: restoring failed (%s)", ifname, exc)
         if self.reapply_at is None or time.time() < self.reapply_at:
             return
         try:

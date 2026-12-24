@@ -55,15 +55,16 @@ STORM_RE = re.compile(r"storm-control (broadcast|multicast|unicast) level (pps )
 PORTFAST_RE = re.compile(r"spanning-tree portfast(?: edge)?( trunk)?")
 
 
-def port_state(lines, rates=None):
+def port_state(lines, rates=None, poe=False):
     """(seed.port_state, notes) for one interface as `show running-config` shows it (IOS leaves defaults out; the
     keepalive a port runs by default is written in, cisco_edgeport.annotate_running). `rates` are the agent's
-    egress policies (cisco_edgeport.policies)."""
+    egress policies (cisco_edgeport.policies). `poe`: the port is one of CISCO_POE_PORTS, so its mode is read."""
     notes = []
     mode, access, native, allowed = None, 1, 1, drift.ALL_VLANS
     desc, shut, speed, duplex = None, False, None, None
     portfast, guard, bpdufilter, protected = False, False, False, False
     storm, macs, portsec = {}, [], False
+    powered = True
     for line in lines:
         l = line.strip()
         f = drift.family(l)
@@ -83,6 +84,8 @@ def port_state(lines, rates=None):
                 speed = int(value)
             elif key == "duplex":
                 duplex = value
+            elif key == "power inline":
+                powered = value != "never"
             continue
         m = re.fullmatch(r"switchport trunk allowed vlan add (.+)", l)
         if m:
@@ -162,7 +165,8 @@ def port_state(lines, rates=None):
         enabled=not shut, name=desc, native=native, tagged=tagged, speed=speed, full_duplex=duplex != "half",
         edge=stp_edge, bpdu_guard=guard and not bpdufilter, stp=not bpdufilter, isolation=protected,
         storm=storm_state, secure_macs=macs if portsec and macs else None, keepalive=edge["keepalive"],
-        lldpmed=edge["lldpmed"], egress_kbps=edge["egress_kbps"] or 0, voice=voice), notes
+        lldpmed=edge["lldpmed"], egress_kbps=edge["egress_kbps"] or 0, voice=voice,
+        poe=("auto" if powered else "off") if poe else None), notes
 
 
 def device_state(top, stp_mode):
@@ -186,10 +190,11 @@ def device_state(top, stp_mode):
     return out
 
 
-def plan(found, running_text, port_names, stp_mode, named=True):
+def plan(found, running_text, port_names, stp_mode, named=True, poe=frozenset()):
     """What to write into the controller for the blocking differences `found`: ({port idx: port_state},
     {device setting: value}, notes). Blocks that seeding cannot reach are named in the notes. `named` is False when
-    the controller's config names no device (no resolv.host.1.name): the switch's hostname is then written too."""
+    the controller's config names no device (no resolv.host.1.name): the switch's hostname is then written too.
+    `poe` names the PoE ports (CISCO_POE_PORTS)."""
     top, sections = drift.parse_running(running_text)
     ports, device, notes = {}, {}, []
     if not named and device_state(top, stp_mode)["name"]:
@@ -197,7 +202,7 @@ def plan(found, running_text, port_names, stp_mode, named=True):
     rates = edgeport.policies(sections)
     for idx, name in enumerate(port_names, start=1):
         if name in found:
-            state, n = port_state(sections.get(f"interface {name}", []), rates)
+            state, n = port_state(sections.get(f"interface {name}", []), rates, name in poe)
             ports[idx] = state
             notes += [f"port {idx} ({name}): {x}" for x in n]
     live = device_state(top, stp_mode)

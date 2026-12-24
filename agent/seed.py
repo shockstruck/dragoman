@@ -85,23 +85,25 @@ class FirstPush:
 
 def port_state(enabled=True, name=None, native=1, tagged=frozenset(), speed=None, full_duplex=True, edge="disabled",
                bpdu_guard=False, stp=True, isolation=False, storm=None, secure_macs=None, keepalive=None,
-               lldpmed=None, egress_kbps=None, voice=None):
+               lldpmed=None, egress_kbps=None, voice=None, poe=None):
     """A port as the switch runs it, in the terms seeding needs: `tagged` is a set of VLAN ids or ALL; `speed` a
     forced speed in Mbit/s (None: auto); `edge` "enabled" or "disabled"; `stp` False for a port that neither sends
     nor heeds BPDUs; `storm` {"type": "rate" or "level", "bcast": n, "mcast": n} or None; `secure_macs` the
     allowed MACs (aa:bb:..) or None. Edge-port settings, each None when the backend does not read it: `keepalive`
     and `lldpmed` booleans, `egress_kbps` the egress limit in kbit/s (0: none), `voice` the voice VLAN id (0: none,
-    which must be tagged on the port)."""
+    which must be tagged on the port). `poe` is the PoE mode, "auto" or "off" (None: no PoE port, or not read)."""
     return {"enabled": enabled, "name": name, "native": native, "tagged": tagged, "speed": speed,
             "full_duplex": full_duplex, "edge": edge, "bpdu_guard": bpdu_guard, "stp": stp, "isolation": isolation,
             "storm": storm, "secure_macs": secure_macs, "keepalive": keepalive, "lldpmed": lldpmed,
-            "egress_kbps": egress_kbps, "voice": voice}
+            "egress_kbps": egress_kbps, "voice": voice, "poe": poe}
 
 
 def override(state, networks):
     """(override fields, None) for one port's state, or (None, why) when the controller cannot express it.
     `networks` maps VLAN id -> network record id."""
     fields = {"name": state["name"]} if state["name"] else {}
+    if state.get("poe"):   # not in OWNED: a port whose PoE is not read keeps the mode set in the controller
+        fields["poe_mode"] = state["poe"]
     if not state["enabled"]:
         return {**fields, **DISABLED}, None
     native, tagged = state["native"], state["tagged"]
