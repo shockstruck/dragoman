@@ -22,7 +22,7 @@ ANSWERS = {"show port all": "port", "show interfaces description": "description"
            "show mac-addr-table": "mac", "show spanning-tree mst port summary 0 all": "stp",
            "show lldp remote-device all": "lldp", "show sysinfo": "sysinfo", "show version": "version",
            "show vlan brief": "vlan", "show spanning-tree": "spanning", "show environment": "environment",
-           "show fiber-ports optics-info all": "optics_info", "show fiber-ports optics all": "optics"}
+           "show fiber-ports optics-info all": "optics_info", "show fiber-ports optics all": "optics", "show process cpu": "cpu"}
 
 
 def text(name):

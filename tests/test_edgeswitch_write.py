@@ -229,7 +229,7 @@ class Writing(unittest.TestCase):
 
     def test_only_its_own_commands_can_be_sent(self):
         w = edgeswitch.Writer(mock.Mock())
-        for bad in ("reload", "write memory", "clear config", "no vlan 1\nreload", "description 'a' reload", "description 'a\nb'", "interface 3/1",
+        for bad in ("reload 1", "write memory", "clear config", "no vlan 1\nreload", "description 'a' reload", "description 'a\nb'", "interface 3/1",
                     "network mgmt_vlan 20", "vlan pvid 20 ", "username x password y", "copy a b", "show running-config"):
             with self.subTest(bad), self.assertRaises(edgeswitch.CliError):
                 w._send(bad)
@@ -441,6 +441,107 @@ class More(Writing):
         self.refused(b, config(), "its link aggregation would change")
         self.assertTrue(b.apply(config({n: {**LAG, "@2": "tagged"} for n in two})))
         self.assertCarries(13, 1, {20})
+
+    def test_isolation_and_storm_control(self):
+        b, ports = self.ready(), self.sw.run["ports"]
+        storm = {"stormctrl.status": "enabled", "stormctrl.type": "level", "stormctrl.bcast": "5", "stormctrl.ucast": "20"}
+        self.assertTrue(b.apply(config({4: {"isolation": "enabled", **storm}, 5: {**storm, "stormctrl.type": "rate"}, 6: {"isolation": "enabled"}}, NETS[:1])))
+        self.assertEqual([ports[n]["protected"] for n in (4, 5, 6)], [True, False, True])
+        self.assertEqual((ports[4]["storm"], ports[5]["storm"], ports[6]["storm"]),
+                         ({"broad": ("level", 5), "uni": ("level", 20)}, {"broad": ("rate", 5), "uni": ("rate", 20)}, {}))
+        self.assertTrue(b.apply(config({4: {**storm, "stormctrl.type": "rate", "stormctrl.ucast": "", "stormctrl.mcast": "9"}}, NETS[:1])))
+        self.assertEqual((ports[4]["storm"], ports[5]["storm"], ports[4]["protected"]), ({"broad": ("rate", 5), "multi": ("rate", 9)}, {}, False))
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(config({4: {**storm, "stormctrl.bcast": "101", "stormctrl.ucast": ""}}, NETS[:1])))
+        self.assertIn("is not one the switch has; left out", "\n".join(logs.output))
+        self.assertEqual(ports[4]["storm"], {})
+        self.sw.strike = {"switchport protected 0": "refuse"}
+        self.assertIs(b.apply(config({4: {"isolation": "enabled", **storm}}, NETS[:1])), False)
+        self.assertEqual((ports[4]["storm"], ports[4]["protected"]), ({}, False))
+
+    def test_isolation_of_an_aggregation(self):
+        b = self.ready()
+        self.assertTrue(b.apply(config({4: {**LAG, "isolation": "enabled"}, 5: {**LAG, "isolation": "enabled"}}, NETS[:1])))
+        self.assertTrue(self.sw.run["lags"][1]["protected"])
+        self.assertTrue(b.apply(config(nets=NETS[:1])))
+        self.assertFalse(self.sw.run["ports"][4]["protected"])
+
+    def snooping(self, *vlans, querier=False):
+        """A config with networks 20 and 30, IGMP snooping on in some of its VLANs."""
+        return config() + "".join(f"\nswitch.vlan.{n}.igmp_snooping={str(v in vlans).lower()}" + f"\nswitch.vlan.{n}.igmp_querier_status=true" * querier
+                                  for n, (v, _) in enumerate(NETS, 1))
+
+    def test_igmp_snooping(self):
+        b = self.ready()
+        self.assertTrue(b.apply(self.snooping(20, 30)))         # in VLANs that are made with it
+        self.assertEqual((self.sw.run["igmp"], self.sw.run["snoop"]), (True, {20, 30}))
+        self.assertTrue(b.apply(self.snooping(1, 30, querier=True)))
+        self.assertEqual(self.sw.run["snoop"], {1, 30})
+        typed = len(self.sw.typed)
+        self.assertTrue(b.apply(self.snooping(1, 30)))
+        self.assertEqual(len(self.sw.typed), typed)
+        self.sw.strike = {"no set igmp 1": "ignore"}
+        self.assertIs(b.apply(self.snooping(20)), False)
+        self.sw.strike = {}
+        self.assertEqual(self.sw.run["snoop"], {1, 30})
+        self.assertTrue(b.apply(self.snooping()))
+        self.assertEqual(self.sw.run["snoop"], set())
+
+    def test_igmp_snooping_that_fails_with_new_vlans_is_taken_back(self):
+        b = self.ready()
+        self.sw.strike = {"set igmp 30": "refuse"}
+        self.assertIs(b.apply(self.snooping(20, 30)), False)
+        self.assertEqual((self.sw.run["snoop"], set(self.sw.run["vlans"]), self.sw.run["igmp"]), (set(), {1}, False))
+
+    def test_what_the_switch_does_not_say_is_not_offered_and_the_rest_works(self):
+        cases = (("show storm-control all", "storm-control"), ("show igmpsnooping", "igmp-snooping"), ("show igmpsnooping 1", "igmp-snooping"))
+        for n, (command, feature) in enumerate(cases):
+            with self.subTest(command):
+                self.sw.strike = {command: "refuse"}
+                b = self.backend()
+                with self.assertLogs("dragoman", "INFO") as logs:
+                    self.assertTrue(b.apply(config({4: VLAN20}) if n else config(nets=NETS[:1])))
+                    self.assertTrue(b.apply(self.snooping(20) + f"\nswitch.port.7.status={('disabled', 'enabled')[n % 2]}"
+                                            "\nswitch.port.7.stormctrl.status=enabled\nswitch.port.7.stormctrl.type=level\nswitch.port.7.stormctrl.mcast=7"))
+                self.assertIn(f"{command!r} is not understood", "\n".join(logs.output))
+                self.assertNotIn(feature, b.features)
+                self.assertEqual((self.sw.run["ports"][7]["on"], bool(self.sw.run["ports"][7]["storm"])), (bool(n % 2), n > 0))
+                self.sw.run["ports"][7]["storm"].clear()
+
+    def test_reset_stats_and_restart(self):
+        wait = mock.patch.object(edgeswitch, "KEY_WAIT", 0.3)
+        wait.start()
+        self.addCleanup(wait.stop)
+        for self.sw.asks, self.sw.enter in ((True, False), (True, True), (False, False)):
+            b = self.backend() if self.sw.cleared else self.ready()
+            b.read_state()
+            b.clear_counters(5)
+            b.clear_counters(None)
+            b.clear_counters(99)
+        self.assertEqual(self.sw.cleared, ["0/5", ""] * 3)
+        dry = self.backend(EDGESWITCH_APPLY="0", EDGESWITCH_ALLOW_REBOOT="1")
+        dry.read_state()
+        dry.clear_counters(5)
+        self.assertIs(dry.reboot({}), False)
+        self.assertIs(b.reboot({}), False)
+        self.assertEqual((len(self.sw.cleared), self.sw.restarts), (6, 0))
+        b = self.backend(EDGESWITCH_ALLOW_REBOOT="1", EDGESWITCH_SAVE="0")
+        for self.sw.enter in (False, True):
+            self.assertTrue(b.reboot({}))
+            self.assertTrue(b.apply(config({5: {"status": "disabled"}}, NETS[:1])))      # not saved, and a restart does not save it
+            self.assertTrue(b.reboot({}))
+            self.assertEqual((self.sw.saves, self.sw.run["ports"][5]["on"]), (0, True))
+        self.assertEqual(self.sw.restarts, 4)
+        for how in ("cut", "refuse"):
+            self.sw.strike = {"reload": how}
+            with self.subTest(how), self.assertRaises((ValueError, OSError)):
+                b.reboot({})
+        self.assertEqual(self.sw.restarts, 4)
+
+    def test_cpu_and_memory(self):
+        system = self.backend().read_state()[1]
+        self.assertEqual((system["cpu"], system["mem_used"], system["mem_total"]), ("1.55", 423227392, 529678336))
+        self.assertEqual(edgeswitch.load(""), {})
 
     def test_poe(self):
         self.sw = EdgeSwitch(poe=range(1, 9))

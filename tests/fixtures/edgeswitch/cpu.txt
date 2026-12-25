@@ -1,0 +1,16 @@
+
+Memory Utilization Report
+
+status      bytes
+------ ----------
+  free  106450944
+ alloc  423227392
+
+CPU Utilization:
+
+  PID      Name                    5 Secs     60 Secs    300 Secs
+-----------------------------------------------------------------
+  765 _interrupt_thread            0.00%       0.01%       0.02%
+  767 bcmL2X.0                     0.58%       0.35%       0.28%
+-----------------------------------------------------------------
+ Total CPU Utilization             1.55%       1.58%       1.50%

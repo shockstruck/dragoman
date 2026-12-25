@@ -16,7 +16,7 @@ import asyncssh
 
 HERE = os.path.join(os.path.dirname(__file__), "fixtures", "edgeswitch")
 SAME = {"show version": "version", "show environment": "environment", "show fiber-ports optics-info all": "optics_info",
-        "show fiber-ports optics all": "optics"}     # answered from the fixture
+        "show fiber-ports optics all": "optics", "show process cpu": "cpu"}     # answered from the fixture
 KEY = asyncssh.generate_private_key("ssh-rsa", key_size=2048)
 INVALID = "                 ^\n% Invalid input detected at '^' marker.\n"
 
@@ -25,12 +25,13 @@ def interface(**more):
     """A port's `member` is what `vlan participation` set, `tag` what `vlan tagging` did: two settings, so a VLAN can be tagged on a
     port that is not in it. The access and trunk settings are kept in every mode, and count only in their own."""
     return {"on": True, "name": "", "mode": "General", "pvid": 1, "accept": "Admit all", "member": {1: "include"}, "tag": set(),
-            "access": 1, "native": 1, "allowed": "All", "stp": True, "edgeport": False, "autoedge": True, **more}
+            "access": 1, "native": 1, "allowed": "All", "stp": True, "edgeport": False, "autoedge": True, "protected": False,
+            "storm": {}, **more}
 
 
 def fresh(poe=()):
     """The settings after a factory reset."""
-    return {"vlans": {1: "default"}, "management": 1, "stp": True, "priority": 32768,
+    return {"vlans": {1: "default"}, "management": 1, "stp": True, "priority": 32768, "igmp": False, "snoop": set(),
             "ports": {n: interface(lag=0, lacp=True, **{"poe": "Auto"} if n in poe else {}) for n in range(1, 17)},
             "lags": {n: interface(static=False) for n in range(1, 7)}}
 
@@ -43,6 +44,7 @@ class EdgeSwitch:
         self.run, self.up = fresh(poe), set(up)
         self.flash = copy.deepcopy(self.run)
         self.strike, self.dead, self.typed, self.saves, self.logins, self.t0 = {}, False, [], 0, 0, time.time()
+        self.asks, self.enter, self.restarts, self.cleared = True, False, 0, []      # `clear counters` and `reload` ask first
         self.name_limit = 64
         self.leaves = {}            # what leaving a port-channel sets on the port, for a firmware that does
         self.hides = False          # general mode's settings are shown only in general mode
@@ -91,11 +93,27 @@ class EdgeSwitch:
                     continue
                 cmd, line = line, ""
                 p.stdout.write(cmd + "\r\n")
+                if not cmd:
+                    prompt()
+                    continue
                 strike = self.strike.get(cmd)
                 if mode[-1] != ">" and not cmd.startswith("show ") and cmd != "terminal length 0":
                     self.typed.append(cmd)
                 if strike == "cut":
                     break
+                if cmd == "reload" and mode[-1] == "#" and not strike:
+                    if (self.run == self.flash or not await self._ask(p, "The system has unsaved changes.\r\nWould you like to save them now?")) \
+                            and await self._ask(p, "Are you sure you would like to reset the system?"):
+                        self.restarts += 1
+                        self.restart()
+                        break
+                    prompt()
+                    continue
+                if cmd.startswith("clear counters") and mode[-1] == "#" and not strike:
+                    if not self.asks or await self._ask(p, "Are you sure you want to clear the port stats?"):
+                        self.cleared.append(cmd[15:])
+                    prompt()
+                    continue
                 if callable(strike):
                     out = strike() or ""
                 else:
@@ -108,6 +126,15 @@ class EdgeSwitch:
         except (asyncssh.Error, OSError):
             pass
         p.exit(0)
+
+    async def _ask(self, p, question):
+        """One key answers, or with `enter` only a line does."""
+        p.stdout.write(f"\r\n{question} (y/n) ")
+        key = await p.stdin.read(1)
+        while self.enter and (more := await p.stdin.read(1)) != "\n":
+            key += more
+        p.stdout.write(key + "\r\n")
+        return key == "y"
 
     def _do(self, cmd, mode):
         at = mode[-1]
@@ -141,9 +168,18 @@ class EdgeSwitch:
         elif at == "Config" and (m := re.fullmatch(r"spanning-tree mst priority 0 (\d+)", cmd)):
             self.run["priority"] = int(m[1]) // 4096 * 4096
             return ""
+        elif at == "Config" and cmd in ("set igmp", "no set igmp"):
+            self.run["igmp"] = cmd == "set igmp"
+            return ""
+        elif at == "Vlan" and (m := re.fullmatch(r"(no )?set igmp (\d+)", cmd)):
+            if int(m[2]) not in self.run["vlans"]:
+                return "VLAN ID not found.\n"
+            (self.run["snoop"].discard if m[1] else self.run["snoop"].add)(int(m[2]))
+            return ""
         elif at == "Vlan" and (m := re.fullmatch(r"(no )?vlan (\d+)", cmd)) and 2 <= int(m[2]) <= 4093:
             if m[1]:
                 self.run["vlans"].pop(int(m[2]), None)
+                self.run["snoop"].discard(int(m[2]))
                 for p in (*self.run["ports"].values(), *self.run["lags"].values()):
                     p["member"].pop(int(m[2]), None)
                     p["tag"].discard(int(m[2]))
@@ -176,6 +212,12 @@ class EdgeSwitch:
             p["lag"] = int(m[2]) if m[1] == "addport" else 0
             if m[1] == "deleteport":
                 p.update(copy.deepcopy(self.leaves))
+        elif re.fullmatch(r"(no )?switchport protected 0", cmd):
+            p["protected"] = on
+        elif m := re.fullmatch(r"storm-control (broad|multi|uni)cast (level|rate) (\d+)", cmd):
+            p["storm"][m[1]] = (m[2], int(m[3]))
+        elif m := re.fullmatch(r"no storm-control (broad|multi|uni)cast (level|rate)", cmd):
+            p["storm"].pop(m[1], None)
         elif re.fullmatch(r"(no )?port lacpmode", cmd) and "lacp" in p:
             p["lacp"] = on
         elif re.fullmatch(r"(no )?port-channel static", cmd) and "static" in p:
@@ -257,6 +299,20 @@ Intf      Type   Mode      Mode       Status     Status Trap    Mode   Mode
                     "Spanning Tree Version............. IEEE 802.1s\nBPDU Guard Mode................... Disabled\n")
         if m := re.fullmatch(r"show spanning-tree interface detailed (0|3)/(\d+)", cmd):
             return self._tree((ports if m[1] == "0" else lags)[int(m[2])])
+        if cmd == "show storm-control all":
+            def cells(p):
+                return " ".join(f"{'Enable' if k in p['storm'] else 'Disable':<7} "
+                                f"{'{1}%'.format(*p['storm'].get(k, ('level', 5))) if p['storm'].get(k, ('level',))[0] == 'level' else p['storm'][k][1]:<8}"
+                                for k in ("broad", "multi", "uni"))
+            return ("\n        Bcast   Bcast    Mcast   Mcast    Ucast   Ucast\n Intf   Mode    Level    Mode    Level    Mode    Level\n"
+                    "------  ------- -------- ------- -------- ------- --------\n" + "".join(f"0/{n:<5} {cells(p)}\n" for n, p in ports.items()))
+        if cmd == "show igmpsnooping":
+            return (f"\nAdmin Mode..................................... {'Enable' if self.run['igmp'] else 'Disable'}\n"
+                    "Multicast Control Frame Count.................. 0\nInterfaces Enabled for IGMP Snooping........... None\n")
+        if (m := re.fullmatch(r"show igmpsnooping (\d+)", cmd)) and int(m[1]) in self.run["vlans"]:
+            return (f"\nVLAN ID........................................ {m[1]}\n"
+                    f"IGMP Snooping Admin Mode....................... {'Enabled' if int(m[1]) in self.run['snoop'] else 'Disabled'}\n"
+                    "Fast Leave Mode................................ Disabled\n")
         if cmd == "show port-channel all":
             return self._channels(lags, inside, lag_up, link)
         if cmd in ("show poe port all", "show poe status all") and any("poe" in p for p in ports.values()):
@@ -324,7 +380,7 @@ General Mode Forbidden VLANs: {','.join(never)}
 Trunking Mode Native VLAN: {p['native']}{' (default)' if p['native'] == 1 else ''}
 Trunking Mode Native VLAN tagging: Disable
 Trunking Mode VLANs Enabled: {allowed}
-Protected Port: False
+Protected Port: {p['protected']}
 
 """
 

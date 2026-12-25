@@ -27,6 +27,7 @@ class Port(NamedTuple):
     loop: bool = False                    # loop protection
     odd: str = ""                         # what the switch does on this port that UniFi cannot express
     isolated: bool = False                # no traffic to other isolated ports
+    storm: Optional[frozenset] = None     # storm control, as "broadcast level 5" or "unicast rate 100"; None: not the agent's
     poe: Optional[bool] = None            # None: no PoE there, or not the agent's
 
 
@@ -179,6 +180,8 @@ def diff(want, live):
                 out.append((idx, f"tagged VLANs {_vlans(a)}, wanted {_vlans(b)}", safe or off))
             elif field == "odd":
                 out.append((idx, a, off))
+            elif field == "storm":
+                out.append((idx, f"storm control {', '.join(sorted(a or ())) or 'off'}, wanted {', '.join(sorted(b or ())) or 'off'}", off))
             else:
                 out.append((idx, f"{field} {a}, wanted {b}", off))
     return out

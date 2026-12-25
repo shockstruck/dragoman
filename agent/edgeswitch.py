@@ -20,6 +20,7 @@ import edgeswitch_plan as plan
 import polled
 import portcfg
 from cisco_lagmirror import annotate
+from cisco_num import ascii_int
 from clishell import CliError
 from cliwrite import CliWriteBackend
 
@@ -41,6 +42,11 @@ CONFIG = (PORTS, SWITCHPORT, DESCRIPTIONS, STATUS, LAGS, STP, STP_ACTIVE, VLANS)
 STP_SUMMARY, STP_PORT = "show spanning-tree summary", "show spanning-tree interface detailed"
 POE_PORTS, POE_STATUS = "show poe port all", "show poe status all"
 OPTICS_INFO, OPTICS = "show fiber-ports optics-info all", "show fiber-ports optics all"
+STORM, CPU = "show storm-control all", "show process cpu"
+SNOOP, SNOOP_VLAN = "show igmpsnooping", "show igmpsnooping {}"
+SNOOP_MAX = 64                       # VLANs: each is asked for on its own, every minute
+KINDS = {"bcast": "broadcast", "mcast": "multicast", "ucast": "unicast"}
+KEY_WAIT = 3                         # seconds to see whether an answer of one key was enough
 POE_OFF = 5                          # seconds without power in a power cycle
 NAME_MAX = 64
 NO_CHANNEL = 1000                    # added to UniFi's number of an aggregation the switch has no port-channel for
@@ -61,6 +67,8 @@ class Writer(Cli):
                          r"|switchport trunk allowed vlan (?:all|\d+(?:,\d+)*)|(?:addport|deleteport) 3/\d+|(?:no )?port lacpmode"
                          r"|(?:no )?port-channel static|(?:no )?spanning-tree(?: port mode| edgeport| auto-edge)?"
                          r"|spanning-tree mst priority 0 \d+|poe opmode (?:auto|shutdown)"
+                         r"|(?:no )?switchport protected 0|(?:no )?set igmp(?: \d+)?|clear counters(?: 0/\d+)?|reload"
+                         r"|storm-control (?:broad|multi|uni)cast (?:level|rate) \d+|no storm-control (?:broad|multi|uni)cast (?:level|rate)"
                          r"|(?:no )?vlan tagging \d+|vlan pvid \d+|vlan participation (?:include|exclude|auto) \d+"
                          r"|vlan acceptframe (?:all|vlanonly|admituntaggedonly)"
                          r"|description '[^\x00-\x1f'\"\\?!|]{1,%d}'|write memory confirm" % NAME_MAX)
@@ -68,6 +76,39 @@ class Writer(Cli):
     def _prompt(self, text):
         m = self.prompt.search(text)
         return m if m and (self.host is None or m[1].strip() == self.host or m[1].startswith(self.host + " (")) else None
+
+    async def run(self, command):
+        """As usual, but `reload` and `clear counters` may ask first. Yes to that, and no to saving, which is a setting of the agent."""
+        if command != "reload" and not command.startswith("clear counters"):
+            return await super().run(command)
+        self._send(command)
+        sure, echo, patience, waits = False, command, self.timeout, False
+        while True:
+            def answer(text):
+                rest = text[text.find(echo) + len(echo):] if echo in text else ""
+                return re.search(r"([^\n]*)\((?:y/n|yes/no)\)[ ?:]*$", rest, re.I) or self._prompt(rest)
+            self.timeout = KEY_WAIT if waits else patience
+            try:
+                hit, text = await self._until(answer)
+            except ConnectionError as exc:
+                if waits and not self.proc.stdout.at_eof():      # one key was not enough: it wants Enter too
+                    waits = False
+                    self.proc.stdin.write("\n")
+                    continue
+                if sure and command == "reload":
+                    return ""
+                raise exc
+            finally:
+                self.timeout = patience
+            if hit.re is self.prompt:
+                out = text[text.find(echo) + len(echo):]
+                if (no := self.refused.search(out[:400])):
+                    raise CliError(f"{command}: {out[no.start():].strip().splitlines()[0][:100]}")
+                return out[:self.prompt.search(out).start()].strip("\n")
+            saving = re.search(r"\bsave", hit[1], re.I)
+            sure, echo = sure or not saving, ""
+            self.proc.stdin.write("n" if saving else "y")
+            waits = True     # an Enter it did not want would answer the next question
 
 
 def clean(text):
@@ -286,6 +327,32 @@ def bridge(summary, active):
     return plan.State(plan.BRIDGE, enabled=_yes(said), priority=int(prio[1]) if prio else None) if said else None
 
 
+def storms(text):
+    """{port: storm control as portcfg.Port has it} from `show storm-control all`: a level in percent, or packets per second."""
+    out = {}
+    for r in table(text):
+        if not re.fullmatch(PORT, r.get("intf", "")) or not {"bcast mode", "bcast level"} <= set(r):
+            continue
+        on = set()
+        for ours, name in KINDS.items():
+            m = re.match(r"(\d+)(?:\.\d+)? *(%|percent)?", r.get(f"{ours} level", ""))
+            if m and r.get(f"{ours} mode", "").lower().startswith("enable"):
+                on.add(f"{name} {'level' if m[2] else 'rate'} {m[1]}")
+        out[r["intf"]] = frozenset(on)
+    return out
+
+
+def load(text):
+    """The inform's CPU and memory from `show process cpu`: the last five seconds, and bytes."""
+    out = {}
+    if m := re.search(r"^ *Total CPU Utilization +([\d.]+)%", text, re.M | re.I):
+        out["cpu"] = m[1]
+    free, used = (re.search(rf"^ *{word} +(\d+) *$", text, re.M | re.I) for word in ("free", "alloc"))
+    if free and used:
+        out.update(mem_total=int(free[1]) + int(used[1]), mem_used=int(used[1]))
+    return out
+
+
 def poe_modes(text):
     """{port: "auto", "shutdown" or "passive24v"} from `show poe port all`."""
     out = {}
@@ -334,9 +401,9 @@ def channels(text):
     return {r["log. intf"]: r.get("type", "").lower().startswith("sta") for r in table(text) if re.fullmatch(LAG, r.get("log. intf", ""))}
 
 
-def states(text, found, named, lag_text="", port_text="", trees=None, poe=None):
+def states(text, found, named, lag_text="", port_text="", trees=None, poe=None, storm=None):
     """{port or port-channel: plan.State}, for the outputs of `show interfaces switchport`, ports(), names(), `show port-channel
-    all`, `show port all`, {port: tree()} and poe_modes()."""
+    all`, `show port all`, {port: tree()}, poe_modes() and storms()."""
     static, lag_of = channels(lag_text), {p: lag for lag, ps in lags(lag_text).items() for p in ps}
     raw = {r["intf"]: r for r in table(port_text) if "intf" in r}
     def ids(said, name):
@@ -361,7 +428,7 @@ def states(text, found, named, lag_text="", port_text="", trees=None, poe=None):
             named.get(port, "") if port in found else "", vid("access mode vlan"), vid("trunking mode native vlan"),
             allowed if allowed == portcfg.ALL else frozenset(allowed), _yes(said.get("trunking mode native vlan tagging", "")), stp, edge,
             lag_of.get(port, ""), port not in found or _yes(raw.get(port, {}).get("lacp mode", "enable")), static.get(port, False),
-            (poe or {}).get(port, ""))
+            (poe or {}).get(port, ""), None, _yes(said.get("protected port", "")), (storm or {}).get(port, frozenset()))
     return out
 
 
@@ -404,9 +471,9 @@ def vlans(text):
 
 # --- meaning --------------------------------------------------------------------------------------------------------
 
-def running(mapped, found, now, switched, ids):
+def running(mapped, found, now, switched, ids, storm):
     """The switch's settings as a portcfg.Config for writing, from states() and switchport(): a port in an aggregation has the
-    VLANs and the spanning tree of its port-channel, and a trunk that carries every VLAN carries those that exist."""
+    VLANs and the spanning tree of its port-channel, and a trunk that carries every VLAN carries those that exist. `storm`: whether storm control is known."""
     out = {}
     for idx, name in enumerate(mapped, start=1):
         if name not in found or name not in now:
@@ -421,9 +488,11 @@ def running(mapped, found, now, switched, ids):
             odd = f"a special port ({kind})"
         out[idx] = portcfg.Port(enabled=s.enabled, name=portcfg.clean_name(s.name), native=native, tagged=tagged, edge=now[carrier].edge,
                                 stp=now[carrier].stp, lag=int(s.lag[2:]) if s.lag else None, poe=s.poe != "shutdown" if s.poe else None,
-                                odd=odd)
+                                isolated=now[carrier].protected, storm=s.storm if storm else None, odd=odd)
     b = now.get(plan.BRIDGE)
-    return portcfg.Config(out, ids, stp=b.enabled if b else True, priority=b.priority if b else None)
+    whole = plan.SNOOPING in now
+    return portcfg.Config(out, ids, stp=b.enabled if b else True, priority=b.priority if b else None, snoop=frozenset(
+        (int(name[5:]), False) for name, s in now.items() if s.mode == plan.VLAN and s.enabled and now[plan.SNOOPING].enabled) if whole else None)
 
 
 def config(mapped, found, named, members, trees, switched, ids):
@@ -464,7 +533,9 @@ class EdgeSwitchBackend(CliWriteBackend):
     label, docs = "edgeswitch", "docs/edgeswitch.md"
     cli = Cli
     prefix, writer, plan, save_command = "EDGESWITCH", Writer, plan, "write memory confirm"
-    features = frozenset({"device-ssh", "vlan-access", "vlan-tagging", "stp", "stp-auto-edge", "lacp"})
+    features = frozenset({"device-ssh", "vlan-access", "vlan-tagging", "stp", "stp-auto-edge", "lacp", "isolation",
+                          "storm-control", "storm-control-percent", "igmp-snooping"})
+    optional = frozenset({"igmp-snooping"})
 
     def __init__(self, state_dir, mac=None):
         spec = os.environ.get("EDGESWITCH_PORTS", "auto")
@@ -476,6 +547,7 @@ class EdgeSwitchBackend(CliWriteBackend):
                          protect=os.environ.get("EDGESWITCH_PROTECT", ""), save=os.environ.get("EDGESWITCH_SAVE", "1"))
         self._management = None      # the VLAN of the switch's own address, as read_config() found it
         self.poe = os.environ.get("EDGESWITCH_POE", "0") == "1"
+        self.allow_reboot = os.environ.get("EDGESWITCH_ALLOW_REBOOT", "0") == "1" and self.apply_enabled
         self._poe, self._budget = {}, 0      # {UniFi port: readings}, watts
         self._ids = frozenset()              # the VLANs of the switch
         self._mute = self._told_mute = set()     # interfaces whose spanning tree is not known, and those the log named
@@ -496,7 +568,7 @@ class EdgeSwitchBackend(CliWriteBackend):
         self._check_map()
 
     def read_state(self):
-        a = self._get(STATE + (OPTICS_INFO, OPTICS) + (POE_PORTS, POE_STATUS) * self.poe, STATE[:1])
+        a = self._get(STATE + (OPTICS_INFO, OPTICS, CPU) + (POE_PORTS, POE_STATUS) * self.poe, STATE[:1])
         found = ports(a[PORTS])
         self._map(found)
         if self.poe:
@@ -519,7 +591,7 @@ class EdgeSwitchBackend(CliWriteBackend):
         annotate(out, {int(lag[2:]): [self.ports.index(p) + 1 for p in members if p in self.ports]
                        for lag, members in lags(a[LAGS]).items()})
         return out, \
-            {} if up is None else {"uptime": up}, neighbours(a[LLDP], self.ports), environment(a[ENVIRONMENT])
+            {**({} if up is None else {"uptime": up}), **load(a[CPU])}, neighbours(a[LLDP], self.ports), environment(a[ENVIRONMENT])
 
     def read_config(self):
         if self.read_only:
@@ -529,12 +601,15 @@ class EdgeSwitchBackend(CliWriteBackend):
             return config(self.ports, found, names(a[DESCRIPTIONS], a[STATUS]), lags(a[LAGS]), spanning(a[STP], a[STP_ACTIVE]),
                           switchport(a[SWITCHPORT]), vlans(a[VLANS]))
         if self._channels is None:           # the spanning tree is asked for one interface at a time, so they are needed first
-            a = self._get((PORTS, LAGS), (PORTS,))
+            a = self._get((PORTS, LAGS, VLANS), (PORTS,))
+            self._ids = vlans(a[VLANS]) or frozenset()
             self._map(ports(a[PORTS]))
             self._channels = tuple(channels(a[LAGS]))
         each = {p: f"{STP_PORT} {p}" for p in (*self.ports, *self._channels)} if "stp" in self.features else {}
+        snooping = "igmp-snooping" in self.features
         a = self._get((PORTS, SWITCHPORT, DESCRIPTIONS, STATUS, LAGS, VLANS, NETWORK, STP_SUMMARY, STP_ACTIVE) + (POE_PORTS,) * self.poe
-                      + tuple(each.values()), CONFIG[:2])
+                      + (STORM,) * ("storm-control" in self.features) + (SNOOP,) * snooping
+                      + tuple(SNOOP_VLAN.format(v) for v in sorted(self._ids)) * snooping + tuple(each.values()), CONFIG[:2])
         found, named = ports(a[PORTS]), names(a[DESCRIPTIONS], a[STATUS])
         self._map(found)
         trees, whole = {p: tree(a[c]) for p, c in each.items()}, bridge(a[STP_SUMMARY], a[STP_ACTIVE])
@@ -550,23 +625,51 @@ class EdgeSwitchBackend(CliWriteBackend):
                 log.info("edgeswitch: %s does not say how the spanning tree of %s is set; left as it is", self.host,
                          ", ".join(p for p in each if p in self._mute))
             self._told_mute = self._mute
-        self._now = states(a[SWITCHPORT], found, named, a[LAGS], a[PORTS], trees, poe_modes(a.get(POE_PORTS, "")))
+        self._now = states(a[SWITCHPORT], found, named, a[LAGS], a[PORTS], trees, poe_modes(a.get(POE_PORTS, "")),
+                           storms(a.get(STORM, "")))
         if whole and "stp" in self.features:
             self._now[plan.BRIDGE] = whole
         self._channels = tuple(channels(a[LAGS]))
         self._up = {i for i, p in enumerate(self.ports, start=1) if p in found and found[p]["up"]}
         m = re.search(r"^Management VLAN ID\.+ *(\d+)", a[NETWORK], re.M)
         self._management = int(m[1]) if m else None
+        if "storm-control" in self.features and not storms(a[STORM]):
+            self._withdraw({"storm-control", "storm-control-percent"}, STORM)
         ids = vlans(a[VLANS])
         self._ids = ids or frozenset()
-        return running(self.ports, found, self._now, switchport(a[SWITCHPORT]), ids)
+        if snooping:
+            self._read_snooping(a)
+        return running(self.ports, found, self._now, switchport(a[SWITCHPORT]), ids, "storm-control" in self.features)
+
+    def _withdraw(self, features, command):
+        """Stop offering what the switch does not say how it is set: nothing could be read back, so nothing is changed."""
+        log.info("edgeswitch: %s: %r is not understood; the controller is not offered %s", self.host, command, ", ".join(sorted(features)))
+        self.features -= features
+
+    def _read_snooping(self, a):
+        """IGMP snooping of the switch and of each VLAN, into self._now. `a` has the answers for the VLANs known before."""
+        more = [SNOOP_VLAN.format(v) for v in sorted(self._ids) if SNOOP_VLAN.format(v) not in a]
+        if more and len(self._ids) <= SNOOP_MAX:
+            a = {**a, **self._get(more, ())}
+        whole = facts(a[SNOOP]).get("admin mode")
+        each = {v: facts(a.get(SNOOP_VLAN.format(v), "")).get("igmp snooping admin mode") for v in sorted(self._ids)}
+        bad = next((SNOOP_VLAN.format(v) for v, said in each.items() if said is None), None)
+        if whole is None or bad:
+            return self._withdraw({"igmp-snooping"}, bad if whole else SNOOP)
+        self._now[plan.SNOOPING] = plan.State(plan.SNOOPING, enabled=_yes(whole))
+        self._now.update({f"vlan {v}": plan.State(plan.VLAN, enabled=_yes(said)) for v, said in each.items()})
 
     def fit(self, want, notes):
         """What the switch does instead of what it cannot do, or does not say: BPDU guard, and in the read-only mode edge ports and the
         bridge priority. A port without a name in UniFi keeps the switch's."""
         if self.read_only:
             return want._replace(ports={i: p._replace(edge="auto", guard=False) for i, p in want.ports.items()}, priority=None)
-        whole, fitted, asked = self._now.get(plan.BRIDGE), {}, self._asked_poe(notes)
+        whole, fitted, asked, storm = self._now.get(plan.BRIDGE), {}, self._asked_poe(notes), self._asked_storm(notes)
+        queriers = sorted(v for v, q in want.snoop or () if q)
+        if queriers:
+            notes.append(f"VLANs {queriers}: the switch is not made an IGMP querier")
+        if want.snoop is not None:
+            want = want._replace(igmp=None, snoop=frozenset((v, False) for v, _ in want.snoop))
         groups = {}
         for i, p in want.ports.items():
             if p.lag:
@@ -579,6 +682,7 @@ class EdgeSwitchBackend(CliWriteBackend):
             own = self._now.get(s.lag) or s if s else plan.State()
             p = p._replace(guard=False, name=name if name and (i, name) not in self._cut_names else has,
                            lag=int(channel[p.lag][2:]) if p.lag in channel else NO_CHANNEL + p.lag if p.lag else None,
+                           storm=storm.get(i, frozenset()) if "storm-control" in self.features else None,
                            poe=asked.get(i, s.poe != "shutdown" if s and s.poe else None))
             if not whole:
                 p = p._replace(stp=True, edge="auto")
@@ -594,6 +698,43 @@ class EdgeSwitchBackend(CliWriteBackend):
 
     def cannot(self, want, live):
         return plan.refusals(self.ports, want, live, self._now, self.uplink, self._up, self._management)
+
+    def _asked_storm(self, notes):
+        """{UniFi port: its storm control} as the controller's config has it."""
+        kv = dict(line.strip().split("=", 1) for line in (self._cfg or "").splitlines() if "=" in line)
+        out = {}
+        for i in range(1, len(self.ports) + 1):
+            said = {k: kv.get(f"switch.port.{i}.stormctrl.{k}") for k in ("status", "type", *KINDS)}
+            if said["status"] != "enabled":
+                continue
+            unit, on = said["type"], set()
+            for key, name in KINDS.items():
+                value = ascii_int(said[key], 0, 100 if unit == "level" else 33554431)
+                if said[key] and (value is None or unit not in ("level", "rate")):
+                    notes.append(f"port {i}: storm control {key} {unit} {said[key]!r} is not one the switch has; left out")
+                elif said[key]:
+                    on.add(f"{name} {unit} {value}")
+            out[i] = frozenset(on)
+        return out
+
+    # --- the controller's buttons -------------------------------------------------------------------------------
+    def clear_counters(self, port):
+        if not self.apply_enabled:
+            log.info("clear-counters: not done (a dry run)")
+        elif port is None or 1 <= port <= len(self.ports):
+            self._send(["clear counters" + (f" {self.ports[port - 1]}" if port else "")])
+            log.info("clear-counters: %s", f"port {port}" if port else "every port")
+
+    def reboot(self, reply):
+        if not self.allow_reboot:
+            log.info("restart requested: not done (EDGESWITCH_ALLOW_REBOOT=0, or a dry run)")
+            return False
+        if "goal" in self._note:
+            log.info("restart requested: not done, as a change is not finished")
+            return False
+        self._send(["reload"])
+        log.info("restart requested: %s is restarting, with the settings it saved last", self.host)
+        return True
 
     # --- PoE (EDGESWITCH_POE) -------------------------------------------------------------------------------------
     def _asked_poe(self, notes):

@@ -1,7 +1,7 @@
 """What an EdgeSwitch has to be sent to run a config (docs/edgeswitch.md, "What it sets"). Pure functions, no switch.
 
-A State is a port ("0/5"), a port-channel ("3/1") or the spanning tree of the whole switch (BRIDGE), as the `show` commands have
-it. goal() says what each should be, steps() the commands from one set of states to another: the same function makes a change and
+A State is a port ("0/5"), a port-channel ("3/1"), the spanning tree of the whole switch (BRIDGE), or its IGMP snooping: as a whole
+(SNOOPING) and of a VLAN ("vlan 20"), as the `show` commands have it. goal() says what each should be, steps() the commands from one set of states to another: the same function makes a change and
 takes it back.
 
 A port keeps its mode where that mode can do what is wanted, and is put in general mode, which can do everything, where it cannot.
@@ -14,20 +14,21 @@ import cliwrite
 import portcfg
 
 MAX_VID, MAX_VLANS, MAX_MEMBERS = 4093, 255, 8
-BRIDGE = "bridge"
+BRIDGE, SNOOPING, VLAN = "bridge", "snooping", "vlan"
+GROUP = 0                       # the protected ports group that UniFi's port isolation uses
 ACCEPT = {"all": "all", "tagged": "vlanonly", "untagged": "admituntaggedonly"}
 EDGE = {"enabled": ["spanning-tree edgeport"], "auto": ["no spanning-tree edgeport", "spanning-tree auto-edge"],
         "disabled": ["no spanning-tree edgeport", "no spanning-tree auto-edge"]}
 
 
 class State(NamedTuple):
-    mode: str = "general"           # "general", "access", "trunk", or BRIDGE
+    mode: str = "general"           # "general", "access", "trunk"; or BRIDGE, SNOOPING, VLAN
     pvid: int = 1                   # general mode: pvid to accept
     plain: frozenset = frozenset()  # untagged VLANs
     tagged: frozenset = frozenset()
     forbidden: frozenset = frozenset()
     accept: str = "all"             # one of ACCEPT, or what the switch said if it is none
-    enabled: bool = True            # for BRIDGE: spanning tree is on
+    enabled: bool = True            # for BRIDGE: spanning tree is on; for SNOOPING and VLAN: so is that
     name: str = ""
     access: int = 1                 # access mode
     native: int = 1                 # trunk mode: native, allowed (VLANs, or portcfg.ALL) and tag_native
@@ -40,13 +41,15 @@ class State(NamedTuple):
     static: bool = False            # a port-channel without LACP
     poe: str = ""                   # "auto", "shutdown", "passive24v"; empty: no PoE, or not the agent's
     priority: Optional[int] = None  # BRIDGE only
+    protected: bool = False         # port isolation
+    storm: frozenset = frozenset()  # as portcfg.Port has it
 
     def settled(self):
         """The part to compare: a name may come back shortened, forbidden VLANs change nothing by themselves, the VLANs of another
         mode than the port's do nothing, and neither do those of a port in an aggregation."""
         out = self._replace(forbidden=frozenset(), name="")
         if self.lag:
-            return out._replace(mode="", stp=True, edge="auto", **NO_GENERAL, **NO_ACCESS, **NO_TRUNK)
+            return out._replace(mode="", stp=True, edge="auto", protected=False, **NO_GENERAL, **NO_ACCESS, **NO_TRUNK)
         return out._replace(lacp=True, **{} if self.mode == "general" else NO_GENERAL, **{} if self.mode == "access" else NO_ACCESS,
                             **{} if self.mode == "trunk" else NO_TRUNK)
 
@@ -121,7 +124,8 @@ def goal(mapped, want, live, now):
         w, l, s = want.ports[idx], live.ports[idx], now[port]
         channel = f"3/{w.lag}" if w.lag else ""
         poe = s.poe if w.poe is None or not s.poe or w.poe == (s.poe != "shutdown") else "auto" if w.poe else "shutdown"
-        s = s._replace(enabled=w.enabled, name=w.name or s.name, lag=channel, lacp=s.lacp or bool(channel), poe=poe)
+        s = s._replace(enabled=w.enabled, name=w.name or s.name, lag=channel, lacp=s.lacp or bool(channel), poe=poe,
+                       storm=s.storm if w.storm is None else w.storm)
         if channel:
             out[port] = s
             if channel in done:      # UniFi gives every port of an aggregation the same settings
@@ -135,10 +139,14 @@ def goal(mapped, want, live, now):
         # The settings of a port-channel that was empty, or of a port that comes out of one, are not in `live`.
         if vlans_differ(w, l) or now[port].lag != channel and (not channel or channel not in had):
             c = with_vlans(c, w.native, frozenset(w.tagged), every)
-        out[carrier] = c._replace(stp=w.stp, edge=w.edge)
+        out[carrier] = c._replace(stp=w.stp, edge=w.edge, protected=w.isolated)
     if BRIDGE in now:
         b = now[BRIDGE]
         out[BRIDGE] = b._replace(enabled=b.enabled or want.stp, priority=b.priority if want.priority is None else want.priority)
+    if SNOOPING in now and want.snoop is not None:
+        on = {v for v, _ in want.snoop}
+        out[SNOOPING] = now[SNOOPING]._replace(enabled=now[SNOOPING].enabled or bool(on))
+        out.update({f"vlan {v}": State(VLAN, enabled=v in on) for v in every})
     return out
 
 
@@ -200,6 +208,11 @@ def port_steps(a, b, every=frozenset()):
             out.append("spanning-tree port mode" if b.stp else "no spanning-tree port mode")
         if b.edge != a.edge or every:
             out += EDGE[b.edge]
+        if b.protected != a.protected or every:
+            out.append(f"{'' if b.protected else 'no '}switchport protected {GROUP}")
+    kinds = {x.split()[0] for x in b.storm}
+    out += [f"no storm-control {x.rpartition(' ')[0]}" for x in sorted(a.storm - b.storm) if x.split()[0] not in kinds]
+    out += [f"storm-control {x}" for x in sorted(b.storm - a.storm)]
     if a.lacp != b.lacp:
         out.append("port lacpmode" if b.lacp else "no port lacpmode")
     if b.lag and a.lag != b.lag:
@@ -224,15 +237,19 @@ def steps(now, to, make=(), drop=(), known=frozenset()):
             body.append("spanning-tree" if b.enabled else "no spanning-tree")
         if a.priority != b.priority:
             body.append(f"spanning-tree mst priority 0 {b.priority}")
+    if SNOOPING in to and to[SNOOPING] != now[SNOOPING]:
+        body.append("set igmp" if to[SNOOPING].enabled else "no set igmp")
+    snoop = [f"{'' if s.enabled else 'no '}set igmp {name[5:]}" for name, s in to.items()
+             if s.mode == VLAN and s.enabled != now.get(name, State(VLAN, enabled=False)).enabled]
     will = members(to)
     for port in sorted(to, key=lambda p: not p.startswith("3/")):        # stable: the ports stay in the switch's order
-        if port == BRIDGE:
+        if to[port].mode in (BRIDGE, SNOOPING, VLAN):
             continue
         a, b = now[port], to[port]
         fresh = a.lag and not b.lag or port in will and port not in was
         if mine := port_steps(a, b, every if fresh else frozenset()):
             body += [f"interface lag {port[2:]}" if port.startswith("3/") else f"interface {port}", *mine, "exit"]
-    return database([f"vlan {v}" for v in sorted(make)]) + (["configure", *body, "exit"] if body else []) + \
+    return database([f"vlan {v}" for v in sorted(make)] + snoop) + (["configure", *body, "exit"] if body else []) + \
         database([f"no vlan {v}" for v in sorted(drop)])
 
 

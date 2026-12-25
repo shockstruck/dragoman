@@ -126,10 +126,10 @@ What you can set from UniFi. The show-only switches are left out.
 | Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ |
 | Loop protection | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ |
 | Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | – | – | ✅ | – |
-| IGMP snooping | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ |
-| Port isolation | ✅ | ✅ | – | – | – | – | – | – | ✅ |
+| IGMP snooping | ✅ | ✅ | ✅ | – | – | – | – | ✅ | ✅ |
+| Port isolation | ✅ | ✅ | – | – | – | – | – | ✅ | ✅ |
 | Port mirroring | ✅ | ✅ | – | – | – | – | – | – | – |
-| Storm control | ✅ | ✅ | – | – | – | – | – | – | – |
+| Storm control | ✅ | ✅ | – | – | – | – | – | ✅ | – |
 | Egress rate limits | ✅ | ✅ | – | – | – | – | – | – | – |
 | Jumbo frames | ✅ | ✅ | – | – | – | – | – | – | – |
 | DHCP snooping | ✅ | ✅ | – | – | – | – | – | – | – |
@@ -142,8 +142,8 @@ What you can set from UniFi. The show-only switches are left out.
 | Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – | – | – |
 | QoS profiles | opt-in | – | – | – | – | – | – | – | – |
 | PoE | untested | – | untested | – | – | – | – | untested | untested |
-| Reset port counters | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ |
-| Restart the switch | opt-in | opt-in | opt-in | – | – | – | opt-in | – | – |
+| Reset port counters | ✅ | ✅ | ✅ | – | – | – | ✅ | ✅ | ✅ |
+| Restart the switch | opt-in | opt-in | opt-in | – | – | – | opt-in | opt-in | – |
 
 ✅ built in · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
 available

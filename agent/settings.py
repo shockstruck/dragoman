@@ -184,7 +184,7 @@ SPEC = [
             "controller then offers and sends nothing for them, and the switch's own setting is left alone. The "
             "Catalyst can withhold `lldp-med`, `egress-rate-limit`, `loop-protection`, `dot1x`, `l3-routing`, "
             "`acl-ip` and `igmp-snooping` (with `igmp-snooping-advanced`) (`docs/cisco.md`, \"Withheld features\"); the "
-            "MikroTik and ICX `igmp-snooping`, the others nothing.",
+            "MikroTik, ICX and EdgeSwitch `igmp-snooping`, the others nothing.",
             empty_ok=True),
     Setting("FIRST_PUSH", "hold", "real", choice("hold", "apply"),
             "`hold`: the controller's first config after an adoption is applied only once it matches the switch; "
@@ -424,6 +424,8 @@ SPEC = [
             "`0` never saves a change on the switch: turning it off and on undoes everything the agent did."),
     Setting("EDGESWITCH_POE", "0", "edgeswitch", flag,
             "`1` shows PoE and lets the controller switch it on and off (`docs/edgeswitch.md`, \"PoE\")."),
+    Setting("EDGESWITCH_ALLOW_REBOOT", "0", "edgeswitch", flag,
+            "`1` lets the controller's Restart restart the switch. It comes back with the settings it saved last."),
     Setting("EDGESWITCH_READ_ONLY", "0", "edgeswitch", flag,
             "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
     Setting("EDGESWITCH_REPIN", "0", "edgeswitch", flag,
@@ -548,10 +550,10 @@ def validate(env):
                 errors.append(f"{name}_APPLY=1: not possible with {name}_READ_ONLY=1")
     if backend in ("routeros", "swos", "tplink", "horaco", "junos", "fastiron", "edgeswitch", "snmp"):
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
-                     - ({"igmp-snooping"} if backend in ("routeros", "fastiron") else set()))
+                     - ({"igmp-snooping"} if backend in ("routeros", "fastiron", "edgeswitch") else set()))
         if off:
             errors.append(f"DEVICE_FEATURES_OFF: this backend cannot withhold {', '.join(off)}; it can withhold "
-                          + ("igmp-snooping" if backend in ("routeros", "fastiron") else "nothing"))
+                          + ("igmp-snooping" if backend in ("routeros", "fastiron", "edgeswitch") else "nothing"))
     if backend != "sim":
         import controller_api
         if env.get("CONTROLLER_URL"):

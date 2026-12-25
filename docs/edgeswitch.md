@@ -64,12 +64,13 @@ point: the controller then draws the switch behind that.
 | spanning tree: role, forwarding or blocked | `show spanning-tree mst port summary 0 all`; where the firmware refuses it (1.12.2 does), `show spanning-tree`, which lists only the active ports |
 | neighbours in the topology | `show lldp remote-device all` |
 | uptime | `show sysinfo` |
+| CPU and memory | `show process cpu` |
 | temperature (the hottest sensor's) and fan level | `show environment` |
 | the module in an SFP cage, its temperature and light levels | `show fiber-ports optics-info all`, `show fiber-ports optics all` |
 
 The clients of a link aggregation (`show port-channel all`) are shown on its first port with a link. A command the switch
-refuses leaves its part empty and is logged once; only `show port all` is required. Errors, drops, CPU and
-memory are not read, and an SFP cage is shown as SFP+ even if it only does 1 Gbit/s. The agent reads
+refuses leaves its part empty and is logged once; only `show port all` is required. Errors and drops
+are not read, and an SFP cage is shown as SFP+ even if it only does 1 Gbit/s. The agent reads
 the switch before every inform, about every 15 to 35 seconds as the controller asks, over a new login each time.
 
 ## Where the agent may run
@@ -105,6 +106,11 @@ refused whole, with the reason in the log. A new network in UniFi is a change to
 | port disabled | `shutdown` |
 | spanning tree on a port, edge port | `spanning-tree port mode`, `spanning-tree edgeport`, `spanning-tree auto-edge` |
 | STP priority | `spanning-tree mst priority 0`. Spanning tree is switched on when it is off; it is never switched off |
+| port isolation | `switchport protected 0`: isolated ports reach every port but each other |
+| storm control | `storm-control broadcast`, `multicast` or `unicast`, as a `level` in percent or a `rate` in packets per second |
+| IGMP snooping of a network | `set igmp <id>` in `vlan database`, and `set igmp` for the switch. Not the querier |
+| Reset Stats | `clear counters`, of a port or of all |
+| Restart, only with `EDGESWITCH_ALLOW_REBOOT=1` | `reload`. What was not saved is gone, with `EDGESWITCH_SAVE=0` every change of the agent |
 | link aggregation | `addport` and `deleteport` with one of the switch's port-channels, with LACP |
 | PoE, only with `EDGESWITCH_POE=1` | `poe opmode auto` or `shutdown` ("PoE", below) |
 
@@ -122,10 +128,12 @@ A port whose mode cannot do what UniFi asks is put in general mode, except the u
 VLANs and spanning tree on it. LACP is switched on for its ports. A static port-channel stays static, and gets no new ports. A port that
 comes out of an aggregation gets all its own settings again. Set up the other end first: until it speaks LACP, the ports carry nothing.
 
-Not translated, and not offered to the controller: BPDU guard (the switch has it for all ports at once only), forced speeds, Restart, Reset
-Stats. VLANs that UniFi does not have stay on the switch. The controller still shows some of these settings, and shows them as applied.
+Not translated, and not offered to the controller: BPDU guard (the switch has it for all ports at once only), forced speeds, jumbo
+frames, port mirroring and rate limits (the switch has them in percent only). VLANs that UniFi does not have stay on the switch. The controller still shows some of these settings, and shows them as applied.
 A port whose `show spanning-tree interface detailed` the agent cannot read keeps its spanning tree as it is. When it can read none, or not
-the switch's own, UniFi is not offered spanning tree and shows every port as Non-Participant; the log names the command.
+the switch's own, UniFi is not offered spanning tree and shows every port as Non-Participant; the log names the command. Storm control and
+IGMP snooping are not offered either when the switch does not say how they are set; everything else goes on working. IGMP snooping is read
+for up to 64 VLANs; `DEVICE_FEATURES_OFF=igmp-snooping` leaves it to the switch.
 
 A config is refused whole, with the reason in the log, when
 
@@ -149,7 +157,7 @@ UniFi says Auto. Switched off in UniFi and on again, it comes back as Auto (802.
 
 ## After an upgrade
 
-A version that offers UniFi more than the one before it (0.18.0-rc.1 had no spanning tree or aggregation; `EDGESWITCH_POE` counts too)
+A version that offers UniFi more than the one before it (0.18.0 had no isolation, storm control or IGMP snooping; `EDGESWITCH_POE` counts too)
 asks the controller for a new config, and holds it like the first one after an adoption: nothing is sent until it matches the switch. So
 UniFi's defaults cannot replace settings that were made on the switch. The log names the ports that differ.
 
@@ -197,9 +205,11 @@ steady traffic rates as the stand-in had them.
 
 The rest of the changes has run only on a simulated ES-16-XG (`tests/edgeswitch_sim.py`), whose commands do what Ubiquiti's reference and forum say.
 Network 11.1.65 (UniFi OS Server) adopted it, and these were applied, read back and set back again: a new network, a port in it with a
-name, a disabled port, an aggregation of two ports, spanning tree off and an edge port, the STP priority, and PoE off. It was also
+name, a disabled port, an aggregation of two ports, spanning tree off and an edge port, the STP priority, PoE off, isolation, storm control and
+IGMP snooping. It was also
 upgraded in place from 0.17.1 and from 0.18.0-rc.1; the upgrade itself changed nothing on the switch.
 
-Not proven on a real switch: names, ports on or off, spanning tree (also showing it in UniFi), saving, taking a change back, any other
+Not proven on a real switch: names, ports on or off, spanning tree (also showing it in UniFi), isolation, storm control, IGMP snooping, the
+buttons for Reset Stats and Restart, CPU and memory, saving, taking a change back, any other
 model, a port-channel with members, ports in access and trunk mode, PoE, seeding with
 `CONTROLLER_URL`, and the drawing of the other models above.
