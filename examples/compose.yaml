@@ -2,7 +2,7 @@
 # containers on a bridge network: each reports an extra address of this Docker host (DEVICE_IP) and gets that address's
 # port 22 for the controller's adoption login. Fill in switch-*.env and secrets/*.env, then: docker compose up -d
 x-agent: &agent
-  image: ghcr.io/wmcparla/dragoman:0.18.0   # or build it: build: ../agent
+  image: ghcr.io/wmcparla/dragoman:0.19.0   # or build it: build: ../agent
   restart: unless-stopped
   read_only: true                 # all state is in /state
   cap_drop: [ALL]

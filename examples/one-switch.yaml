@@ -4,7 +4,7 @@
 # docs/deploy.md, "Networking", has the other ways, and compose.yaml an example with two switches.
 services:
   dragoman:
-    image: ghcr.io/wmcparla/dragoman:0.18.0
+    image: ghcr.io/wmcparla/dragoman:0.19.0
     restart: unless-stopped
     read_only: true                 # all state is in /state
     cap_drop: [ALL]

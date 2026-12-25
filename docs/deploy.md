@@ -4,7 +4,7 @@ One container per switch. Each container is one UniFi device to the controller: 
 volume, its own address for the adoption SSH login. The image is built from `agent/`; CI publishes it to the
 repository's GitHub container registry for every `v*` tag (`.github/workflows/ci.yml`), for amd64 and arm64:
 
-    docker pull ghcr.io/wmcparla/dragoman:0.18.0      # a release; tags 0.18.0 and 0.18 (the latest 0.18.x)
+    docker pull ghcr.io/wmcparla/dragoman:0.19.0      # a release; tags 0.19.0 and 0.19 (the latest 0.19.x)
     docker build -t dragoman agent/                  # or build it yourself
 
 `examples/one-switch.yaml` runs one container for one switch (the README's quick start). `examples/compose.yaml` runs two Catalysts for a controller elsewhere on the network: `switch-a.env` and
