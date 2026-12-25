@@ -48,7 +48,8 @@ into read-only, and the log says so.
 
 | Device Model | Firmware | Ports |
 |---|---|---|
-| ZX-SWTGW218AS | V1.9, V1.9.1 | 9 |
+| HC-SWTGW218AS, ZX-SWTGW218AS: also what is under "More on V1.9.1" | V1.9.1 | 9 |
+| ZX-SWTGW218AS | V1.9 | 9 |
 | ZX-SWTG124AS | V1.9 | 6 |
 | RTL8373 (what V1.9.1 shows when no model name is stored; also the Hasivo PoE firmware) | V1.9.1 | 9 |
 | HC-SWTGW218AS | V200.1.16 | 9 |
@@ -85,15 +86,54 @@ the log. The uplink can be in the list too, which also keeps its tagged VLANs.
 | no native VLAN, only tagged ones | Accepted Frame Type "Tag-only" | Hybrid, "Tag Only"; refused by firmware without Hybrid ports (V200.1.x) |
 | port disabled | State on the Port Setting page. Speed and flow control are sent along unchanged | the same |
 
+### More on V1.9.1
+
+On an HC-SWTGW218AS or ZX-SWTGW218AS with firmware V1.9.1 the agent also sets:
+
+| UniFi | On the switch |
+|---|---|
+| port speed and duplex | Speed/Duplex: 10M to 2.5G on ports 1 to 8, 100M to 10G on the SFP+ port |
+| aggregation | a Trunk with LACP: two of them, 2 to 4 ports each. All its ports get the settings of the lowest one |
+| port isolation | the port's Port Isolation List: every port but the other isolated ones. One isolated port alone is nothing to set |
+| mirroring | one mirror port, both directions |
+| storm control, in percent | Storm Control in kbit/s of 2.5G, or 10G on the SFP+ port. Multicast sets the known and the unknown limit. Limits in packets per second are not translated |
+| egress rate limit | Egress Rate, rounded down to a multiple of 16 kbit/s. Not in an aggregation: the switch refuses that |
+| IGMP snooping, on any network | IGMP Enable. The switch has one setting for all VLANs, and no querier |
+| spanning tree, bridge priority, edge ports | with `HORACO_STP=1` only, see "Spanning tree" |
+| Reset Stats for all ports | Clear on the Port Statistics page. One port alone is not possible |
+| Restart | with `HORACO_ALLOW_REBOOT=1` only. Changes that were not saved are lost |
+
+It passes jumbo frames as shipped (16383 bytes), so the controller is not offered them. `DEVICE_FEATURES_OFF` can take away `lacp`,
+`isolation`, `storm-control`, `egress-rate-limit` and `igmp-snooping`: the switch's own setting then stays.
+
+**After an update from 0.18.0 or older** the first config is held until UniFi matches the switch, because UniFi is offered more than before. The
+log names what differs.
+
+### Spanning tree
+
+The switch comes with spanning tree off, while UniFi has it on for every switch. So the agent leaves it alone unless you set
+`HORACO_STP=1`; if it is on, UniFi shows it either way.
+
+- **Each time it is switched on, or its bridge priority changes, the switch passes nothing on for about half a minute.** The agent
+  cannot reach it either, and waits up to 90 seconds before it calls the change failed. Do it when nobody minds.
+- Set it once the agent is applying: a new adoption is held until UniFi matches the switch, and with spanning tree off on the switch
+  it never would.
+- It cannot be switched off for one port, and it has no BPDU guard.
+- Loop Detection on the same page ends when spanning tree is switched on.
+
+### VLANs
+
 VLANs are made as `VLAN<id>`; one that exists keeps its name. A VLAN that UniFi does not have is deleted when its last port leaves it.
-Not translated, and not offered to the controller: link aggregation, spanning tree, port names, forced speeds, PoE, Restart,
-Reset Stats.
+Not translated on any of these switches: port names, PoE, routing. On those not named under "More on V1.9.1" also link aggregation,
+spanning tree, forced speeds, Restart and Reset Stats.
 
 A config is refused whole, with the reason in the log, when
 
 - the agent does not know the uplink for sure: `HORACO_UPLINK` is not set, or that port has no link;
 - it would switch the uplink off or change its untagged VLAN, or change a port in `HORACO_PROTECT`;
-- a port is in a link aggregation, on the switch or in UniFi;
+- a port is in a link aggregation, on the switch or in UniFi. On V1.9.1 (above) only if it is one without LACP, or has more than four ports,
+  or is the third;
+- it would change the uplink's speed or aggregation, or make it the mirror port; or there would be two mirror ports;
 - there would be more than 32 VLANs, with those on the switch and VLAN 1;
 - a port would have no VLAN at all, or a kind of port the firmware does not have;
 - a VLAN on the switch has a name the agent cannot read, which V1.x would store damaged;
@@ -106,7 +146,8 @@ A change runs at once, but the switch forgets it at a restart until it is saved.
 - before the first form, the settings are read again. If they are not the ones that were compared, nothing is sent and they are
   compared again;
 - ports go off first. Then VLANs are made and widened, ports move, VLANs are narrowed and deleted, and ports go on. No port
-  is without its untagged VLAN on the way;
+  is without its untagged VLAN on the way. An aggregation that changes is taken apart first and made again after the VLANs, since the
+  switch deletes one whose ports differ; spanning tree is last;
 - after every form the settings are read back, before the next one is sent. The Port Setting page shows a change late, so
   the agent waits up to 20 seconds;
 - when everything reads back right it is saved. Otherwise the old settings are written back, and nothing is saved;
@@ -130,9 +171,9 @@ applies the change again.
 | uptime | System Info (V200.x) |
 
 V1.x counts no bytes, so the controller shows no traffic rates for it. The switch lists a link aggregation in place of its
-ports: each port then gets the link of the aggregation, and the lowest one its counters and clients. The agent reads at most ten pages of
-the MAC table, which on V200.x is 100 clients. It reads every 30 seconds. PoE, spanning tree, port names and neighbours are not
-read. With `CONTROLLER_URL` set the agent writes the switch's own settings into the controller (`docs/seed.md`).
+ports once the other end answers: each port then gets the link of the aggregation, and the lowest one its counters and clients. The agent reads at most ten pages of
+the MAC table, which on V200.x is 100 clients. It reads every 30 seconds. PoE, port names and neighbours are not read, and
+spanning tree (each port's role, state and cost) only on the V1.9.1 switches above. With `CONTROLLER_URL` set the agent writes the switch's own settings into the controller (`docs/seed.md`).
 
 ## Proven, and not
 
@@ -177,7 +218,14 @@ controller, then ports moved to other VLANs, tagged and untagged, one disabled a
 
 On a physical switch, an HC-SWTGW218AS on V1.9.1 with 8 + 1 ports (issue #93; dragoman 0.16.0, read-only, UniFi Network 10.6.111):
 adopted, and the link speeds of all nine ports (100M, 1G and 2.5G, and 10G on the SFP+ port), the uplink and the clients per port and
-VLAN were read. In the emulator that model ran V200.1.16 only, so the agent does not write to it on V1.9.1.
+VLAN were read. Nothing was changed on it.
+
+What is under "More on V1.9.1" ran on the ZX-SWTGW218AS V1.9.1 firmware with HC-SWTGW218AS stored as its model name (2026-12-25): all of it set
+at once, read back, saved, the power cut, read again and taken back, after which every settings page was as before. The connection was
+broken at every form of such a change (22 and the save, eight ways) and of one with spanning tree (5 and the save, four ways): 208 cases.
+Each ended with the new settings saved, or the old ones after a power cut. A UniFi Network 10.6.109 lab controller set and took back
+all but IGMP snooping (an aggregation, isolation, a mirror port, storm control, an egress limit, a forced speed), switched spanning tree on
+and restarted the switch. Whether a switch sold as HC-SWTGW218AS runs the same file is not known: only the version was compared.
 
 What the pages mean was first read from [terraform-provider-hrui](https://github.com/brennoo/terraform-provider-hrui) (no code taken).
 
@@ -186,7 +234,9 @@ Not proven:
 - **any change to a physical switch**: the restart that undoes it, how long each form takes, a page that differs in a detail;
 - firmware V200.x on a physical switch, reading included;
 - that traffic is separated: the emulator shows the switch's settings, and no frames were sent through its ports to check them;
-- a 5G link, a 10G link on a copper port, an aggregation with LACP, counters above 32 bits, other controller versions.
+- a 5G link, a 10G link on a copper port, counters above 32 bits, other controller versions;
+- an aggregation whose other end answers with LACP: the emulator has no other end, so the form for bundled ports ran on a static one;
+- that any limit, copy, isolation or spanning tree does to traffic what its page says.
 
 ## What PoE would need
 

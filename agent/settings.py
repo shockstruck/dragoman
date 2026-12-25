@@ -357,6 +357,10 @@ SPEC = [
             "would send."),
     Setting("HORACO_READ_ONLY", "0", "horaco", flag,
             "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("HORACO_STP", "0", "horaco", flag,
+            "`1` lets the controller set spanning tree: on or off, the bridge priority and edge ports. The switch passes nothing on for "
+            "half a minute when it starts (`docs/horaco.md`, \"Spanning tree\")."),
+    Setting("HORACO_ALLOW_REBOOT", "0", "horaco", flag, "`1` lets the controller's Restart restart the switch."),
     # Juniper backend
     Setting("JUNOS_HOST", None, "junos", host, "The switch's management address.", required=True),
     Setting("JUNOS_PORT", "22", "junos", integer(1, 65535), "The SSH port that answers NETCONF (22, or 830)."),
@@ -541,6 +545,10 @@ def validate(env):
             errors.append("HORACO_UPLINK: required with HORACO_APPLY=1 (nothing on the switch undoes a change that cuts the agent off)")
         if env.get("HORACO_READ_ONLY") == "1":
             errors.append("HORACO_APPLY=1: not possible with HORACO_READ_ONLY=1")
+    if backend == "horaco" and env.get("HORACO_READ_ONLY") == "1":
+        for name in ("HORACO_STP", "HORACO_ALLOW_REBOOT"):
+            if env.get(name) == "1":
+                errors.append(f"{name}=1: not possible with HORACO_READ_ONLY=1")
     for name in ("EDGESWITCH", "FASTIRON"):
         if backend == name.lower() and env.get(f"{name}_APPLY") == "1":
             if not int(env.get(f"{name}_UPLINK") or 0):

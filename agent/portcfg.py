@@ -29,6 +29,9 @@ class Port(NamedTuple):
     isolated: bool = False                # no traffic to other isolated ports
     storm: Optional[frozenset] = None     # storm control, as "broadcast level 5" or "unicast rate 100"; None: not the agent's
     poe: Optional[bool] = None            # None: no PoE there, or not the agent's
+    speed: Optional[tuple] = None         # (Mbit/s, full duplex) it is held to; None: negotiated
+    egress: int = 0                       # egress limit in kbit/s; 0: none
+    mirror: Optional[int] = None          # the port whose traffic is copied to this one
 
 
 class Config(NamedTuple):
@@ -38,6 +41,7 @@ class Config(NamedTuple):
     priority: Optional[int] = None        # bridge priority; None: leave it
     igmp: Optional[bool] = None           # IGMP snooping on; None: not known, or not the agent's
     other: tuple = ()                     # device-wide states on the switch that a push would change, in words
+    tree: Optional[bool] = None           # `stp`, from a backend that also switches spanning tree off
     snoop: Optional[frozenset] = None     # (VLAN id, querier) of the VLANs with IGMP snooping; None: not known per VLAN
 
 
@@ -87,11 +91,11 @@ def parse(text, count):
             tagged=frozenset(tagged - {native}), edge=edge if edge in ("enabled", "disabled") else "auto",
             guard=p.get("stp.bpdu_guard") == "enabled", stp=p.get("stp.port_mode", "enabled") != "disabled",
             lag=ascii_int(p.get("lag"), 1, 1000) if p.get("opmode") == "aggregate" else None,
-            loop=p.get("keepalive") == "enabled", isolated=p.get("isolation") == "enabled")
-        if p.get("autoneg") == "disabled" and p.get("speed"):
-            notes.append(f"port {idx}: forced speed {p['speed']} is not translated; the port keeps the switch's setting")
-        if p.get("opmode") == "mirror":
-            notes.append(f"port {idx}: mirror is not translated")
+            loop=p.get("keepalive") == "enabled", isolated=p.get("isolation") == "enabled",
+            speed=(ascii_int(p["speed"], 1, 10 ** 6) or p["speed"], p.get("duplex") != "disabled")
+            if p.get("autoneg") == "disabled" and p.get("speed") else None,
+            egress=ascii_int(p.get("egress_rate_limit_kbps"), 1, 10 ** 8) or 0,
+            mirror=ascii_int(p.get("mirror_port"), 1, 1000) or 0 if p.get("opmode") == "mirror" else None)
     prio = kv.get("switch.stp.priority")
     priority = ascii_int(prio, 0, 61440)
     if prio and (priority is None or priority % 4096):
@@ -115,13 +119,28 @@ def parse(text, count):
                   kv.get("switch.stp.status") == "enabled", priority, bool(snooping), snoop=frozenset(snooping)), notes
 
 
+def _unmoved(want, features, notes):
+    """limit() for the settings the controller offers for every switch."""
+    for idx, p in want.ports.items():
+        if p.speed and "port-speed" not in features:
+            notes.append(f"port {idx}: forced speed {p.speed[0]} is not translated; the port keeps the switch's setting")
+            p = p._replace(speed=None)
+        if p.mirror is not None and "mirror" not in features:
+            notes.append(f"port {idx}: mirror is not translated")
+            p = p._replace(mirror=None)
+        want.ports[idx] = p
+
+
 def limit(want, features, notes):
     """`want` without the settings a backend with these `features` does not have, noted where the controller asks for
     one: they then compare as equal and are never sent."""
+    want = want._replace(ports=dict(want.ports))
+    _unmoved(want, features, notes)
     for feature, field, off, words in (("lacp", "lag", None, "link aggregation"),
+                                       ("egress-rate-limit", "egress", 0, "an egress rate limit"),
                                        ("loop-protection", "loop", False, "loop protection"),
                                        ("isolation", "isolated", False, "port isolation")):
-        asked = [i for i, p in want.ports.items() if getattr(p, field)]
+        asked = [i for i, p in want.ports.items() if getattr(p, field) != off]
         if asked and feature not in features:
             notes.append(f"ports {asked}: {words} is not translated")
             want = want._replace(ports={i: p._replace(**{field: off}) for i, p in want.ports.items()})
@@ -155,6 +174,8 @@ def diff(want, live):
         out.append(("switch", f"VLANs missing: {_vlans(want.vlans - live.vlans)}", True))
     if want.stp and not live.stp:
         out.append(("switch", "spanning tree is off", False))
+    if want.tree is False and live.tree:
+        out.append(("switch", "spanning tree is on, wanted off", False))
     if want.stp and want.priority is not None and live.priority is not None and want.priority != live.priority:
         out.append(("switch", f"bridge priority {live.priority}, wanted {want.priority}", False))
     if None not in (want.igmp, live.igmp) and want.igmp != live.igmp:
@@ -210,8 +231,15 @@ def protected(want, live, ports, setting):
 
 def seed_state(port, features=()):
     """A Port as seed.port_state, for writing the switch's settings into the controller. Aggregation is not seeded."""
+    storm, units = {}, set()
+    for kind, unit, value in (x.split(" ") for x in port.storm or ()):
+        units.add(unit)
+        storm[kind[0] + "cast"] = float(value) if "." in value else int(value)
+    speed, full = port.speed or (None, True)
     return seed.port_state(enabled=port.enabled, name=port.name, native=port.native, tagged=port.tagged,
                            edge=port.edge, bpdu_guard=port.guard, stp=port.stp, isolation=port.isolated,
+                           speed=speed, full_duplex=full, storm={"type": units.pop(), **storm} if len(units) == 1 else None,
+                           egress_kbps=port.egress if "egress-rate-limit" in features else None,
                            keepalive=port.loop if "loop-protection" in features else None)
 
 

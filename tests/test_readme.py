@@ -5,10 +5,13 @@ import re
 import unittest
 
 import tests.util
+import horaco_more
 import settings
 
 COLUMNS = {"Catalyst": "cisco", "RouterOS": "routeros", "SwOS Lite": "swos", "TP-Link": "tplink", "Horaco": "horaco", "Juniper": "junos",
            "EdgeSwitch": "edgeswitch", "ICX": "fastiron"}
+# What a backend claims on some of its switches only: "some" in the README.
+SOME = {"horaco": horaco_more.FEATURES}
 # README row: the capabilities.FEATURES names behind it. Rows without one (port names, mirroring) are not in here.
 ROWS = {
     "VLANs, tagged and untagged": {"vlan-access", "vlan-tagging"},
@@ -87,7 +90,8 @@ class Readme(unittest.TestCase):
         for name, needs in ROWS.items():
             for column, backend in COLUMNS.items():
                 with self.subTest(row=name, column=column):
-                    self.assertEqual(rows[name][head.index(column)], "✅" if needs <= features(backend) else "–")
+                    mark = "–" if not needs <= features(backend) else "some" if needs & SOME.get(backend, set()) else "✅"
+                    self.assertEqual(rows[name][head.index(column)], mark)
 
     def test_links_lead_somewhere(self):
         for target, anchor in re.findall(r"\]\((?!https?:)([^)#]*)(?:#([^)]*))?\)", self.readme):

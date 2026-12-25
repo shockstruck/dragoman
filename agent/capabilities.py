@@ -106,6 +106,9 @@ FEATURES = {
     # Switch ACL rules (Policy Table, switch.acl.ip.N.* / switch.acl.mac.N.*) have no bit: the counts
     # max_custom_ip_acls and max_custom_mac_acls are the claim, and a count of 0 keeps that kind of rule away.
     "acl-ip": (None, 0),
+    # Offered to every switch, so without a bit: a backend names them to have them translated (portcfg.limit()).
+    "port-speed": (None, 0),
+    "mirror": (None, 0),
     "acl-mac": (None, 0),
     # The port editor's QoS profiles (per-port DSCP/CoS matching, remarking and queues), with the counts
     # max_qos_profiles and max_class_maps. The Catalyst cannot honour them (docs/cisco.md, "QoS"); the simulated

@@ -46,7 +46,18 @@ class ParseTest(unittest.TestCase):
         c, notes = portcfg.parse(cfg({1: {"pvid": "²", "speed": "100", "autoneg": "disabled"}},
                                      nets=[(1, "untagged"), (5000, "tagged")], priority=100), 1)
         self.assertEqual((c.ports[1].native, c.vlans, c.priority), (1, frozenset({1}), None))
+        self.assertEqual(len(notes), 2)
+        portcfg.limit(c, set(), notes)
+        self.assertEqual(notes[2:], ["port 1: forced speed 100 is not translated; the port keeps the switch's setting"])
+
+    def test_speed_mirror_and_storm_control(self):
+        c, notes = portcfg.parse(cfg({1: {"autoneg": "disabled", "speed": "1000", "duplex": "disabled", "opmode": "mirror", "mirror_port": "2"},
+                                      2: {"egress_rate_limit_kbps": "640"}}), 2)
+        self.assertEqual((c.ports[1].speed, c.ports[1].mirror, c.ports[2].egress, notes), ((1000, False), 2, 640, []))
+        self.assertEqual({p[-3:] for p in portcfg.limit(c, set(), notes).ports.values()}, {portcfg.Port()[-3:]})
         self.assertEqual(len(notes), 3)
+        state = portcfg.seed_state(c.ports[2]._replace(storm=frozenset({"broadcast level 2.5"})), {"egress-rate-limit"})
+        self.assertEqual((state["storm"], state["egress_kbps"]), ({"type": "level", "bcast": 2.5}, 640))
 
     def test_aggregation(self):
         lag = {"opmode": "aggregate", "lag": "2"}

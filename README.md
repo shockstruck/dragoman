@@ -121,16 +121,16 @@ What you can set from UniFi. The show-only switches are left out.
 | VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Port names | ✅ | ✅ | ✅ | ✅ | – | – | ✅ | ✅ | ✅ |
-| Port speed | ✅ | ✅ | – | – | – | – | – | – | – |
-| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | – | ✅ | ✅ | ✅ |
+| Port speed | ✅ | ✅ | – | – | – | some | – | – | – |
+| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | some | ✅ | ✅ | ✅ |
 | Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ |
 | Loop protection | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ |
-| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | – | – | ✅ | – |
-| IGMP snooping | ✅ | ✅ | ✅ | – | – | – | – | ✅ | ✅ |
-| Port isolation | ✅ | ✅ | – | – | – | – | – | ✅ | ✅ |
-| Port mirroring | ✅ | ✅ | – | – | – | – | – | – | – |
-| Storm control | ✅ | ✅ | – | – | – | – | – | ✅ | – |
-| Egress rate limits | ✅ | ✅ | – | – | – | – | – | – | – |
+| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | some | – | ✅ | – |
+| IGMP snooping | ✅ | ✅ | ✅ | – | – | some | – | ✅ | ✅ |
+| Port isolation | ✅ | ✅ | – | – | – | some | – | ✅ | ✅ |
+| Port mirroring | ✅ | ✅ | – | – | – | some | – | – | – |
+| Storm control | ✅ | ✅ | – | – | – | some | – | ✅ | – |
+| Egress rate limits | ✅ | ✅ | – | – | – | some | – | – | – |
 | Jumbo frames | ✅ | ✅ | – | – | – | – | – | – | – |
 | DHCP snooping | ✅ | ✅ | – | – | – | – | – | – | – |
 | Port security | ✅ | ✅ | – | – | – | – | – | – | – |
@@ -142,10 +142,10 @@ What you can set from UniFi. The show-only switches are left out.
 | Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – | – | – |
 | QoS profiles | opt-in | – | – | – | – | – | – | – | – |
 | PoE | untested | – | untested | – | – | – | – | untested | untested |
-| Reset port counters | ✅ | ✅ | ✅ | – | – | – | ✅ | ✅ | ✅ |
-| Restart the switch | opt-in | opt-in | opt-in | – | – | – | opt-in | opt-in | – |
+| Reset port counters | ✅ | ✅ | ✅ | – | – | some | ✅ | ✅ | ✅ |
+| Restart the switch | opt-in | opt-in | opt-in | – | – | some | opt-in | opt-in | – |
 
-✅ built in · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
+✅ built in · **some** on the models and firmwares its guide names · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
 available
 
 **✅ does not mean proven on real hardware.** Each guide says what was measured and what was not. On OpenWrt, many features

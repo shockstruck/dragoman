@@ -8,12 +8,14 @@ import itertools
 import os
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 import urllib.parse
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
 import horaco
+import horaco_more as more
 import lifecycle
 import portcfg
 from tests.test_horaco import LOGIN_FORM, TO_LOGIN, text
@@ -56,7 +58,12 @@ class Switch(http.server.ThreadingHTTPServer):
         self.run.update({"in": {1: {i: "U" for i in every if i != 2}, 10: {2: "U", ports: "T"}}, "pvid": {i: 10 if i == 2 else 1 for i in every},
                          "frames": dict.fromkeys(every, "All")} if kind == "v1" else
                         {"type": {i: ("Access", 1, set(), set()) for i in every} | {2: ("Access", 10, set(), set()), ports: ("Trunk", 1, {1, 10}, set())}})
+        self.run.update({"lag": {}, "bundled": set(), "reach": {i: set(every) for i in every}, "mirror": None, "egress": dict.fromkeys(every, 0),
+                         "storm": {(k, i): 0 for k in range(4) for i in every}, "igmp": False, "loop": ("0", "2", "10"), "bridge": more.NEW_BRIDGE,
+                         "edge": dict.fromkeys(every, more.NEW_EDGE)} if kind == "v1" else {})
         self.flash = copy.deepcopy(self.run)
+        self.restarts = self.cleared = 0
+        self.static = set()              # the aggregations without LACP
         self.open, self.forms, self.saves, self.strike, self.dead, self.late, self.up = False, [], 0, {}, False, [], {ports}
         self.trunk, self.bare = False, []
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -80,7 +87,10 @@ class Switch(http.server.ThreadingHTTPServer):
                 return self.refuse("VLAN table is full" if v1 else "Most support 32 VLANs")
             r["names"][vid] = form.get("name", "")
             if v1:
-                r["in"][vid] = {i: "UT"[int(form[f"vlanPort_{i - 1}"])] for i in range(1, self.ports + 1) if form[f"vlanPort_{i - 1}"] != "2"}
+                r["in"][vid] = {i: "UT"[int(v)] for k, v in form.items() if k.startswith("vlanPort_") and v != "2" for i in self.numbered(k[9:])}
+                self.split()
+        elif v1 and self.more(path, form) is not None:
+            return self.more(path, form, True)
         elif path == horaco.DELETE:
             vid = int(next(k for k in form if k.startswith("remove_"))[7:])
             if r["in"][vid] if v1 else any(vid in {n} | t | u for _, n, t, u in r["type"].values()):
@@ -89,8 +99,8 @@ class Switch(http.server.ThreadingHTTPServer):
             if v1:
                 del r["in"][vid]
         elif path == horaco.PVIDS and v1:
-            i = int(form["ports"]) + 1
-            r["pvid"][i], r["frames"][i] = int(form["pvid"]), ("All", "Tag-only", "Untag-only")[int(form["vlan_accept_frame_type"])]
+            for i in self.numbered(form["ports"]):
+                r["pvid"][i], r["frames"][i] = int(form["pvid"]), ("All", "Tag-only", "Untag-only")[int(form["vlan_accept_frame_type"])]
         elif path == horaco.PVIDS:
             i = int(next(k for k in form if k.startswith("port"))[4:]) + 1
             native = int(form.get("vlan_access") or form.get("vlan_native" if self.kind == "hybrid" else "vlan_trunk"))
@@ -102,8 +112,89 @@ class Switch(http.server.ThreadingHTTPServer):
             else:
                 r["type"][i] = ("Trunk", native, some[0], set()) if form["vlan_type"] == "1" else ("Access", native, set(), set())
         elif path == "port.cgi":
-            i = int(form["portid"] if v1 else next(k for k in form if k.startswith("port"))[4:]) + 1
-            self.late.append([self.lag, i, form["state"] == "1"])    # shown some readings later
+            for i in self.numbered(form["portid"]) if v1 else [int(next(k for k in form if k.startswith("port"))[4:]) + 1]:
+                self.late.append([self.lag, i, form["state"] == "1", self.SPEEDS[form["speed_duplex"]] if v1 else None])    # shown some readings later
+        return ""
+
+    SPEEDS = {"0": "Auto", "1": "10 Half", "2": "10 Full", "3": "100 Half", "4": "100 Full", "5": "1000Full", "6": "2.5G Full", "8": "10G Full"}
+
+    def numbered(self, number):
+        """The ports of a number in a form: 0 to 8, and 10 and 11 for the aggregations that are bundled."""
+        n = int(number)
+        name = f"Trunk{n - self.ports}"
+        ports = [n + 1] if n < self.ports else sorted(self.run["lag"][name]) if name in self.run["bundled"] else []
+        return ports if n >= self.ports or not self.row(n + 1).startswith("Trunk") else []
+
+    def row(self, i):
+        """What the pages call a port."""
+        return next((n for n in self.run.get("bundled", ()) if i in self.run["lag"][n]), f"Port {i}")
+
+    def split(self):
+        """An aggregation whose ports no longer have the same VLANs is gone."""
+        for name, ports in list(self.run["lag"].items()):
+            if len({frozenset((v, how[i]) for v, how in self.run["in"].items() if i in how) for i in ports}) > 1:
+                self.ungroup(name)
+
+    def ungroup(self, name):
+        self.run["lag"].pop(name, None)
+        self.run["bundled"].discard(name)
+
+    def more(self, path, form, act=False):
+        """The forms of horaco_more. None for another one; without `act` nothing is done."""
+        r = self.run
+        if path not in (more.TRUNK, more.UNTRUNK, more.REACH, more.MIRROR, more.UNMIRROR, more.STORM, more.LIMIT, more.SNOOP, more.LOOP,
+                        more.BRIDGE, more.EDGE, horaco.STATS, horaco.RESTART):
+            return None
+        if not act:
+            return ""
+
+        def named(names):
+            return {i for i in range(1, self.ports + 1) if self.row(i) in names}
+        if path == more.TRUNK:
+            name, ports = f"Trunk{form['id']}", {int(n) + 1 for n in form.all("ports")}
+            if any(ports & p for n, p in r["lag"].items() if n != name):
+                return self.refuse("Port already used by another trunk")
+            self.ungroup(name)                                # a refusal below has already deleted it
+            for wrong, words in ((not 2 <= len(ports) <= 4, "The number of selected ports exceeds limit"),
+                                 (any(r["egress"][i] for i in ports), "Port with ingress/egress rate limiting cannot be a trunk member port"),
+                                 (r["mirror"] and r["mirror"][1] in ports, "Mirroring port cannot be a trunk member port")):
+                if wrong:
+                    return self.refuse(words)
+            r["lag"][name] = ports
+            self.split()
+            if name not in r["lag"]:
+                return self.refuse("Joined VLAN of trunk member ports should be the same")
+        elif path == more.UNTRUNK:
+            self.ungroup(f"Trunk{int(next(k for k in form if k.startswith('remove_'))[7:]) + 1}")
+        elif path == more.REACH:
+            for i in named(form.all("port")):
+                r["reach"][i] = named(form.all("isolationlist"))
+        elif path == more.MIRROR:
+            r["mirror"] = {"1": "Rx", "2": "Tx", "3": "BOTH"}[form["mirror_direction"]], int(form["mirroring_port"]) + 1, named(form.all("mirrored_port"))
+        elif path == more.UNMIRROR:
+            r["mirror"] = None
+        elif path == more.STORM:
+            for i in named([form["portid"]]):
+                rate = int(form.get("rate", 0)) if form["action"] == "1" else 0
+                r["storm"][int(form["storm_filter"]), i] = rate if rate < (10 ** 7 if i == 9 else 2500000) else 0
+        elif path == more.LIMIT:
+            for i in self.numbered(form["portid"]):
+                r["egress"][i] = int(form["rate"]) // 16 * 16 if form["state"] == "1" else 0
+        elif path == more.SNOOP:
+            r["igmp"] = "enable_igmp" in form
+        elif path == more.LOOP:
+            if "3" in (r["loop"][0], form["func_type"]) and r["loop"][0] != form["func_type"]:
+                r["bridge"], r["edge"] = more.NEW_BRIDGE, dict.fromkeys(r["edge"], more.NEW_EDGE)
+            r["loop"] = form["func_type"], form["interval_time"], form["recover_time"]
+        elif path == more.BRIDGE:
+            r["bridge"] = tuple(int(form[f]) for f in ("version", "priority", "maxage", "hello", "delay"))
+        elif path == more.EDGE:
+            for i in self.numbered(form["portid"]):
+                r["edge"][i] = int(form["cost"]), int(form["priority"]), form["p2p"], form["edge"] == "true"
+        elif path == horaco.STATS:
+            self.cleared += 1
+        else:
+            self.restarts += 1
         return ""
 
     def after(self):
@@ -124,8 +215,38 @@ class Switch(http.server.ThreadingHTTPServer):
             return ",".join(map(str, sorted(numbers))) or "-"
         if path == "info.cgi":
             return INFO.format(*self.model)
+        lines = [i for i in every if self.row(i) == f"Port {i}" or i == min(self.run["lag"][self.row(i)])]     # an aggregation is one line
+
+        def listed(ports):
+            """1,3,Trunk1"""
+            return ",".join(dict.fromkeys(self.row(i).removeprefix("Port ") for i in sorted(ports, key=lambda i: (self.row(i)[0] == "T", i)))) or "-"
         if path == horaco.STATS:
-            return table(["Port", "State", "Link Status"], *([f"Port {i}", "Enable", "Link Up" if i in self.up else "Link Down"] for i in every))
+            return table(["Port", "State", "Link Status"], *([self.row(i), "Enable", "Link Up" if i in self.up else "Link Down"] for i in lines))
+        if self.kind == "v1" and not self.trunk and path == horaco.TRUNKS:
+            return table(*([n, "static" if n in self.static else "LACP", ids(p), ids(p) if n in r["bundled"] else "", ""] for n, p in sorted(r["lag"].items())))
+        if self.kind == "v1" and path in (more.REACH, more.MIRROR, more.STORM, more.EGRESS, more.IGMP, more.LOOP, more.BRIDGE, more.EDGE):
+            if path == more.REACH:
+                return table(*([self.row(i), listed(r["reach"][i])] for i in lines))
+            if path == more.MIRROR:
+                return table([r["mirror"][0], r["mirror"][1], listed(r["mirror"][2])] if r["mirror"] else ["Disable", "-", "-"])
+            if path == more.STORM:
+                return table(*([self.row(i), *(r["storm"][k, i] or "Off" for k in (3, 2, 0, 1))] for i in lines))
+            if path == more.EGRESS:
+                return table(*([self.row(i), "Unlimited", r["egress"][i] or "Unlimited"] for i in lines))
+            if path == more.IGMP:
+                return f'<input type="checkbox" name="enable_igmp"{" checked" * r["igmp"]}>'
+            if path == more.LOOP:
+                return '<select name="func_type">' + "".join(f'<option value="{v}"{" selected" * (v == r["loop"][0])} >x' for v in "013") + \
+                    f'</select><input type="text" name="interval_time" value="{r["loop"][1]}"><input type="text" name="recover_time" value="{r["loop"][2]}">'
+            on = r["loop"][0] == "3"
+            if path == more.BRIDGE:
+                version, priority, *rest = r["bridge"]
+                return table(["Spanning Tree Status", "Enable" if on else "Disable"], ["Root MAC Address", "02:00:00:00:00:AA"], ["Root Port", "9"]) + \
+                    "".join(f'<select name="{n}"><option value="{v}" selected>x</select>' for n, v in (("version", version), ("priority", priority))) + \
+                    "".join(f'<input type="text" name="{n}" value="{v}">' for n, v in zip(("maxage", "hello", "delay"), rest))
+            return table(*([self.row(i), "Forwarding" if i in self.up else "Disabled", ("Root" if i in self.up else "-") if on else "Disabled", c or "Auto",
+                            "2000" if i in self.up else "-", p, "False" if p2p == "false" else "True", "-", str(edge), "-"]
+                           for i in lines for c, p, p2p, edge in [r["edge"][i]]))
         if path == horaco.TRUNKS:
             return table(["", "Trunk1", "static", "3-4", "3-4"]) if self.trunk else table()
         if path == horaco.MACS:
@@ -135,18 +256,21 @@ class Switch(http.server.ThreadingHTTPServer):
                 x[0] -= 1
                 if x[0] < 0:
                     r["on"][x[1]] = x[2]
+                    if x[3]:
+                        r["speed"][x[1]] = x[3]
                     self.late.remove(x)
             state = {i: "Enable" if r["on"][i] else "Disable" for i in every}
-            return table(*([f"Port {i}", state[i], r["speed"][i], "Link Down", r["flow"][i], "Off"] if self.kind == "v1" else
-                           [f"Port {i}", state[i], "Auto", "Half Duplex", r["speed"][i], "10M", r["flow"][i], "Off"] for i in every))
+            return table([f"Port {self.ports}", "Enable Disable", "Auto 100M/Full 1000M/Full 2500M/Full 10G/Full", "Off On"] if self.kind == "v1" else [""],
+                         *([self.row(i), state[i], r["speed"][i], "Link Down", r["flow"][i], "Off"] if self.kind == "v1" else
+                           [f"Port {i}", state[i], "Auto", "Half Duplex", r["speed"][i], "10M", r["flow"][i], "Off"] for i in lines))
         if path == horaco.VLANS and self.kind == "v1":
             return table(["VLAN", "VLAN Name", "Member Ports", "Tagged Ports", "Untagged Ports", "Delete"],
-                         *([v, n, ids(r["in"][v]), *(ids(i for i, how in r["in"][v].items() if how == h) for h in "TU"), ""] for v, n in sorted(r["names"].items())))
+                         *([v, n, listed(r["in"][v]), *(listed(i for i, how in r["in"][v].items() if how == h) for h in "TU"), ""] for v, n in sorted(r["names"].items())))
         if path == horaco.VLANS:
             return '<input name="enable_vlan" type="checkbox" checked>' + table(
                 ["Select", "No.", "VLAN ID", "VLAN Name"], *(["", n, v, name] for n, (v, name) in enumerate(sorted(r["names"].items()), 1)))
         if path == horaco.PVIDS and self.kind == "v1":
-            return table(["Port", "PVID", "Accepted Frame Type"], *([f"Port {i}", r["pvid"][i], r["frames"][i]] for i in every))
+            return table(["Port", "PVID", "Accepted Frame Type"], *([self.row(i), r["pvid"][i], r["frames"][i]] for i in lines))
         if path == horaco.PVIDS:
             def row(i):
                 kind, native, tagged, plain = r["type"][i]
@@ -156,6 +280,17 @@ class Switch(http.server.ThreadingHTTPServer):
             field = "vlan_native" if self.kind == "hybrid" else "vlan_trunk"
             return f'<select name="{field}"></select>' + table(["Port", "Port vlan type", "Access VLAN", "Native VLAN", "Trunk vlan"], *map(row, every))
         return None
+
+
+class Fields(dict):
+    """A form; all() has every value of a field that is there more than once."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.pairs = pairs
+
+    def all(self, name):
+        return [v for k, v in self.pairs if k == name]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -178,7 +313,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         s, path = self.server, self.path[1:]
-        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode(), keep_blank_values=True))
+        form = Fields(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode(), keep_blank_values=True))
         if s.dead:
             return None
         if path == "login.cgi":
@@ -225,7 +360,9 @@ class Case(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = {"HORACO_HOST": "127.0.0.1", "HORACO_PORT": str(s.server_port), "HORACO_USER": "admin", "HORACO_PW": "admin",
                "HORACO_UPLINK": str(s.ports), "HORACO_APPLY": "1", "FIRST_PUSH": "apply", **env}
-        for p in (mock.patch.dict(os.environ, env), mock.patch.object(horaco, "CONFIRM", 0.1), mock.patch.object(horaco.time, "sleep", lambda _: None)):
+        now = itertools.count()                 # a second for each look at the clock, so that no wait depends on the machine
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(horaco, "CONFIRM", 4), mock.patch.object(horaco, "CONFIRM_TREE", 4),
+                  mock.patch.object(horaco, "time", types.SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(now)))):
             p.start()
             self.addCleanup(p.stop)
         self.s, self.b = s, horaco.HoracoBackend(tmp.name)
@@ -259,14 +396,14 @@ class Forms(unittest.TestCase):
         every = (True, False)
         state = {("vlan", 1): "", ("vlan", 20): "x", ("in", 20, 1): "U", ("in", 20, 2): "T", ("on", 1): False, ("speed", 1): ("10G Full", "On")}
         none = frozenset()
-        cases = [("v1-plain", "vlans", horaco.vlan_form(state, 20, 9)),
+        cases = [("v1-plain", "vlans", horaco.vlan_form(state, 20, more.Ports(9))),
                  *(("v200", "pvids", horaco.type_form(t, 1, False)) for t in (("access", 1, none, none), ("trunk", 1, frozenset({1, 10}), none))),
                  *(("hybrid", "pvids", horaco.type_form(t, 1, True)) for t in (
                      ("access", 1, none, none), ("trunk", 1, frozenset({1, 10}), none), ("hybrid:all", 1, frozenset({10}), frozenset({1})),
                      ("hybrid:tag-only", 10, frozenset({10}), none), ("hybrid:untag-only", 1, none, frozenset({1})))),
-                 *(("v1", "port", horaco.state_form({("on", 1): on, ("speed", 1): (w, f)}, 1)) for on, w, f in itertools.product(
+                 *(("v1", "port", horaco.state_form({("on", 1): on, ("speed", 1): (w, f)}, 1, more.Ports(9))) for on, w, f in itertools.product(
                      every, ("Auto", "100 Full", "1000Full", "2.5G Full"), horaco.FLOW)),
-                 *(("v200", "port", horaco.state_form({("on", 1): on, ("speed", 1): (d, w, f)}, 1)) for on, d, w, f in itertools.product(
+                 *(("v200", "port", horaco.state_form({("on", 1): on, ("speed", 1): (d, w, f)}, 1, more.Ports(9))) for on, d, w, f in itertools.product(
                      every, horaco.DUPLEX, ("Auto", "10M", "100M", "1000M", "2500M", "10G"), horaco.FLOW))]
         for kind, page, (action, form) in cases:
             with self.subTest(kind=kind, form=form):
@@ -328,6 +465,8 @@ class Writing(Case):
         for kind, speed in (("v1", "1000Full"), ("v200", "1000M")):
             with self.subTest(kind):
                 s, _ = self.start(kind)
+                if kind == "v1":
+                    s.model = ("RTL8373", "V1.9.1")         # one whose speeds are not the controller's to set
                 s.run["speed"][3], s.run["flow"][3] = speed, "On"
                 self.assertIs(self.apply(self.same(p3=(1, (), "off"))), True)
                 self.assertEqual((s.run["on"][3], s.flash["on"][3], len(s.forms)), (False, False, 2))

@@ -3,7 +3,8 @@ Many brands sell these switches with the same pages.
 
   read    port.cgi, port.cgi?page=stats, mac.cgi, vlan.cgi, trunk.cgi, info.cgi. Two generations of the pages exist:
           firmware V1.x lists the member ports of each VLAN, V200.x lists each port as access, trunk or hybrid
-  write   only with HORACO_APPLY=1 and on the firmwares in TESTED: VLANs, the untagged VLAN of a port, port on or off
+  write   only with HORACO_APPLY=1 and on the firmwares in TESTED: VLANs, the untagged VLAN of a port, port on or off;
+          on those in horaco_more.SWITCHES what that module adds too
   safety  a change runs at once but survives a restart only when it is saved. Every form is read back before the next
           one is sent, and all is saved once everything reads back right; otherwise the old settings are written back.
           A change that cuts the agent off is undone by turning the switch off and on
@@ -14,12 +15,15 @@ HTTP only. The switch knows a login by a cookie that is the MD5 of user name and
 import hashlib
 from html.parser import HTMLParser
 import http.client
+import json
 import logging
 import os
 import re
 import time
 import urllib.parse
 
+from cisco_lagmirror import annotate
+import horaco_more as more
 import polled
 import portcfg
 import webread
@@ -31,17 +35,20 @@ TIMEOUT = 10
 READ_EVERY = 30          # seconds between readings; the switch's CPU is an 8051
 REFUSED = 600            # seconds without another try after a refused login
 CONFIRM = 20             # seconds a written form has to read back; the port page takes up to 9 to show a change
+CONFIRM_TREE = 90        # the same for a form after which spanning tree starts anew: 31 in the emulator
 MAC_PAGES = 10           # pages of the MAC table read each time
 MAX_VLANS = 32           # VLAN 1 included
 STATS, VLANS, PVIDS = "port.cgi?page=stats", "vlan.cgi?page=static", "vlan.cgi?page=port_based"
-TRUNKS, MACS = "trunk.cgi?page=group", "mac.cgi?page=fwd_tbl"
+TRUNKS, MACS, RESTART = "trunk.cgi?page=group", "mac.cgi?page=fwd_tbl", "reboot.cgi"
 DELETE, SAVE = "vlan.cgi?page=getRmvVlanEntry", "save.cgi"
 # (Device Model, Firmware Version, ports) that writing was tested on, in the emulator. An update file run there has no
 # model name and shows the chip's, so the name the vendor gives that file is listed next to it.
+# The HC-SWTGW218AS on V1.9.1 is the ZX file with that name stored.
 TESTED = {("ZX-SWTGW218AS", "V1.9", 9), ("ZX-SWTG124AS", "V1.9", 6), ("ZX-SWTGW218AS", "V1.9.1", 9), ("RTL8373", "V1.9.1", 9),
-          ("HC-SWTGW218AS", "V200.1.16", 9), ("ZX310S-4T2XH", "V200.2.5", 6), ("RTL8372", "V200.2.5", 6)}
+          ("HC-SWTGW218AS", "V1.9.1", 9), ("HC-SWTGW218AS", "V200.1.16", 9), ("ZX310S-4T2XH", "V200.2.5", 6), ("RTL8372", "V200.2.5", 6)}
 # What the Port Setting page shows, as the form's values. Switching a port on or off sends its speed along.
 V1_SPEEDS = {"auto": 0, "10half": 1, "10full": 2, "100half": 3, "100full": 4, "1000full": 5, "2.5gfull": 6, "10gfull": 8}
+ROLES = {"root", "designated", "alternate", "backup"}
 DUPLEX = {"Auto": 2, "Full Duplex": 1, "Half Duplex": 0}
 SPEEDS = {"Auto": 10, "10M": 0, "100M": 1, "1000M": 2, "2500M": 5, "5G": 6, "10G": 4}
 FLOW = {"Off": 0, "On": 1}
@@ -131,14 +138,21 @@ def speed(text):
     return (int(m[1]) * (1000 if m[2] else 1) if m else 0), "half" not in text.lower()
 
 
-def trunks(page):
-    """{"Trunk1": its ports} of the aggregations."""
+def groups_of(page):
+    """{"Trunk1": (type, its ports, those of them that are bundled)} of the aggregations. The switch lists an aggregation in
+    place of its bundled ports; one with LACP has none until the other end answers."""
     out = {}
     for r in page.rows:
         name = next((c for c in r[:2] if re.fullmatch(r"Trunk\d+", c)), None)   # V200.x: a box to tick comes first
         if name:
-            out[name] = members(r[r.index(name) + 2])
+            kind, ports, bundled = r[r.index(name) + 1:r.index(name) + 4]
+            out[name] = kind, members(ports), members(bundled)
     return out
+
+
+def trunks(page):
+    """{"Trunk1": its bundled ports} of the aggregations that have some."""
+    return {name: bundled for name, (_, _, bundled) in groups_of(page).items() if bundled}
 
 
 def cages(page):
@@ -293,8 +307,8 @@ def typed(pvids):
     """Whether the page of the ports' VLANs is that of V200.x."""
     return any(r[:2] == ["Port", "Port vlan type"] for r in pvids.rows)
 
-def config(total, port, static, pvids, groups):
-    """The switch's configuration as a portcfg.Config."""
+def config(total, port, static, pvids, groups, managed=()):
+    """The switch's configuration as a portcfg.Config. `managed`: the aggregations that are the agent's to set."""
     vlans, ids = (typed_vlans if typed(pvids) else member_vlans)(static, pvids)
     in_group, out = {p: name for name, ports in groups.items() for p in ports}, {}
     for i in range(1, total + 1):
@@ -302,14 +316,14 @@ def config(total, port, static, pvids, groups):
         if name not in vlans or name not in port:
             raise ValueError(f"port {i} is missing on a page: not a switch this backend knows")
         p = vlans[name]._replace(enabled=port[name][0])
-        out[i] = p if name == i else p._replace(odd="; ".join(filter(None, (
+        out[i] = p if name == i or name in managed else p._replace(odd="; ".join(filter(None, (
             p.odd, f"in the link aggregation {name}, which the agent does not manage"))))
     return portcfg.Config(out, frozenset(ids))
 
 
-def table(total, port, stats, macs, groups, sfp):
+def table(total, port, stats, macs, groups, sfp, tree=None):
     """The port table. The switch lists an aggregation in place of its ports: each of them gets its state, and the
-    lowest one its counters and clients."""
+    lowest one its counters and clients. `tree` {port: (role, state, path cost, edge)}."""
     in_group, rows = {p: name for name, ports in groups.items() for p in ports}, []
     for i in range(1, total + 1):
         name = in_group.get(i, i)
@@ -318,7 +332,7 @@ def table(total, port, stats, macs, groups, sfp):
         (enabled, rate, full), (up, counters) = port[name], stats[name]
         first = name == i or i == min(groups[name])
         rows.append(polled.row(i, f"Port {i}", up, rate, i in sfp, full, enabled, macs.get(name, ()) if first else (),
-                               counters if first else {}, **polled.stp_fields(None, None, 0, False, up)))
+                               counters if first else {}, **polled.stp_fields(*(tree or {}).get(i, (None, None, 0, False)), up)))
     return rows
 
 
@@ -333,13 +347,15 @@ def table(total, port, stats, macs, groups, sfp):
 #   ("speed", port): the words of the Port Setting page; never changed, but sent along when a port is switched
 
 def cells(page, static, pvids):
-    """The dict above, from the Port Setting page and the two VLAN pages."""
+    """The dict above, from the Port Setting page and the two VLAN pages; without `pvids`, of the first alone."""
     out = {}
     for r in page.rows:
         name = port_name(r[0]) if r else None
         if name is not None and len(r) in (6, 8):
             out["on", name] = on(r[1])
             out["speed", name] = (r[2], r[4]) if len(r) == 6 else (r[2], r[4], r[6])
+    if pvids is None:
+        return out
     if typed(pvids):
         out.update({("vlan", int(r[2])): r[3] for r in static.under("Select", "No.", "VLAN ID")
                     if len(r) >= 4 and r[2].isdigit()})
@@ -401,11 +417,11 @@ def goal(want, live, now):
     return out
 
 
-def vlan_form(state, vid, count):
+def vlan_form(state, vid, ports):
     """V1.x: one VLAN with all its ports. 0 untagged, 1 tagged, 2 not a member."""
     how = {"U": 0, "T": 1, None: 2}
     return VLANS, {"vid": vid, "name": state["vlan", vid],
-                   **{f"vlanPort_{i}": how[state.get(("in", vid, i + 1))] for i in range(count)}}
+                   **{f"vlanPort_{ports.number(i)}": how[state.get(("in", vid, i))] for i in ports.leads()}}
 
 
 def type_form(kind, port, hybrid):
@@ -421,10 +437,10 @@ def type_form(kind, port, hybrid):
     return PVIDS, {**form, **{f"VLAN{v}{end}": "on" for v in sorted(tagged)}, **{f"VLAN{v}_untag": "on" for v in sorted(plain)}}
 
 
-def state_form(state, port):
+def state_form(state, port, ports):
     speed = state["speed", port]
     if len(speed) == 2:
-        return "port.cgi", {"portid": port - 1, "state": int(state["on", port]), "speed_duplex": V1_SPEEDS[v1_speed(speed[0])],
+        return "port.cgi", {"portid": ports.number(port), "state": int(state["on", port]), "speed_duplex": V1_SPEEDS[v1_speed(speed[0])],
                             "flow": FLOW[speed[1]], "submit": "   Apply   ", "cmd": "port"}
     return "port.cgi", {f"port{port - 1}": "on", "state": int(state["on", port]), "duplex": DUPLEX[speed[0]],
                         "speed": SPEEDS[speed[1]], "flowctrl": FLOW[speed[2]], "cmd": "port"}
@@ -440,33 +456,36 @@ def speed_known(speed):
     return speed[0] in DUPLEX and speed[1] in SPEEDS and speed[2] in FLOW
 
 
-def steps(now, to, count, hybrid, again=()):
+def steps(now, to, count, hybrid, again=(), bundled=None):
     """[(page, form, state after it)] from `now` to `to`. No port is without its untagged VLAN on the way: VLANs are made
     and widened first, then the ports move, then VLANs are narrowed and deleted. Ports go off before all that and on after
-    it, so that none is on with VLANs meant for when it is off. The ports in `again` are switched even when they read right."""
-    out, state = [], dict(now)
+    it, so that none is on with VLANs meant for when it is off. The ports in `again` are switched even when they read right.
+    `bundled` {port: aggregation} are those the switch lists as one."""
+    out, state, ports = [], dict(now), more.Ports(count, bundled)
 
     def step(page, form):
         out.append((page, form, dict(state)))
 
     def switch(on):
-        for i in range(1, count + 1):
+        for i in ports.leads():
             if to["on", i] == on and (state["on", i] != on or i in again):
-                state["on", i] = on
-                step(*state_form(state, i))
+                state.update({("on", p): on for p in ports.together(i)})
+                step(*state_form(state, i, ports))
 
     switch(False)
+    more.first_steps(state, to, step, ports)
     ids = sorted(k[1] for k in to if k[0] == "vlan")
     old = any(k[0] == "pvid" for k in now)
     for v in ids:
-        more = {k: how for k, how in to.items() if k[:2] == ("in", v) and k not in state}
-        if more or state.get(("vlan", v)) != to["vlan", v]:
-            state.update({("vlan", v): to["vlan", v], **more})
-            step(*vlan_form(state, v, count) if old else (VLANS, {"vid": v, "name": to["vlan", v]}))
-    for i in range(1, count + 1):
+        added = {k: how for k, how in to.items() if k[:2] == ("in", v) and k not in state}
+        if added or state.get(("vlan", v)) != to["vlan", v]:
+            state.update({("vlan", v): to["vlan", v], **added})
+            step(*vlan_form(state, v, ports) if old else (VLANS, {"vid": v, "name": to["vlan", v]}))
+    for i in ports.leads():
         if state.get(("pvid", i)) != to.get(("pvid", i)):
-            vid, frames = state["pvid", i] = to["pvid", i]
-            step(PVIDS, {"ports": i - 1, "pvid": vid, "vlan_accept_frame_type": FRAMES[frames]})
+            vid, frames = to["pvid", i]
+            state.update({("pvid", p): (vid, frames) for p in ports.together(i)})
+            step(PVIDS, {"ports": ports.number(i), "pvid": vid, "vlan_accept_frame_type": FRAMES[frames]})
         if state.get(("type", i)) != to.get(("type", i)):
             state["type", i] = to["type", i]
             step(*type_form(to["type", i], i, hybrid))
@@ -476,10 +495,11 @@ def steps(now, to, count, hybrid, again=()):
             for k in have:
                 del state[k]
             state.update(final)
-            step(*vlan_form(state, v, count))
+            step(*vlan_form(state, v, ports))
         if v not in ids:              # V1.9.1 deletes a VLAN only when no port is in it
             del state["vlan", v]
             step(DELETE, {f"remove_{v}": "on", **({"Delete": "    Delete    "} if old else {})})
+    more.last_steps(state, to, step, ports, state_form)
     switch(True)
     return out
 
@@ -498,7 +518,7 @@ def words(key, have, want):
         kind, native, tagged, plain = value
         return f"{kind}, native {native}, tagged {sorted(tagged)}, untagged {sorted(plain)}"
     what = {"vlan": "VLAN {}", "in": "VLAN {} on port {}", "pvid": "PVID of port {}", "type": "VLANs of port {}",
-            "on": "port {} on", "speed": "speed of port {}"}[key[0]].format(*key[1:])
+            "on": "port {} on", "speed": "speed of port {}", **more.WORDS}[key[0]].format(*key[1:])
     return f"{what}: {shown(have)}, not {shown(want)}"
 
 
@@ -561,7 +581,9 @@ class Changed(Exception):
 class HoracoBackend(PolledBackend):
     label, docs = "horaco", "docs/horaco.md"
     read_every = READ_EVERY
-    features = frozenset({"device-ssh", "vlan-access", "vlan-tagging"})
+    # What horaco_more adds is taken away again once the switch turns out to be another one (_known()).
+    features = frozenset({"device-ssh", "vlan-access", "vlan-tagging"}) | more.FEATURES
+    optional = frozenset({"lacp", "isolation", "storm-control", "egress-rate-limit", "igmp-snooping"})
 
     def __init__(self, state_dir, mac=None):
         self.read_only = os.environ.get("HORACO_READ_ONLY", "0") == "1"
@@ -571,16 +593,21 @@ class HoracoBackend(PolledBackend):
         self.web = Web(self.host, int(os.environ.get("HORACO_PORT", "80")), os.environ["HORACO_USER"],
                        os.environ["HORACO_PW"])
         self._sfp, self._cut = set(), False
-        self._now, self._links, self._groups, self._hybrid = {}, set(), {}, False   # as read_config() found them
+        self._now, self._links, self._groups, self._members, self._hybrid = {}, set(), {}, {}, False   # as read_config() found them
         self._undo_first = None      # (state before, what the agent wrote, the config) of a push that is not undone yet
         self._last = set()           # what the last form was to change
         self._cut_off = None         # the config during which the agent lost the switch
         self._told = None
         self._unsaved = False
+        self._more, self._bundled, self._static = None, {}, {}      # whether it is one of more.SWITCHES
+        self._offers = os.path.join(state_dir, "horaco-offers.json")
+        self.allow_reboot = os.environ.get("HORACO_ALLOW_REBOOT", "0") == "1" and not self.read_only
         if self.read_only:
             self.features = frozenset({"device-ssh"})
         else:
-            self.limits["max_vlan_count"] = MAX_VLANS
+            self.limits.update(more.LIMITS, max_vlan_count=MAX_VLANS)
+            if os.environ.get("HORACO_STP", "0") != "1":
+                self.features -= more.TREE
 
     # --- read ---------------------------------------------------------------------------------------------------
     def _page(self, path):
@@ -589,6 +616,12 @@ class HoracoBackend(PolledBackend):
     def _known(self, about):
         """Writing is for the switches it was tested on. On any other one HORACO_APPLY=1 turns into read-only."""
         what = about.get("Device Model"), about.get("Firmware Version"), len(self.ports)
+        self._more = what in more.SWITCHES
+        if not self._more:
+            self.features -= more.FEATURES
+            self.limits.pop("max_mirror_sessions", None)
+        if self.apply_enabled and what in TESTED:
+            self._hold_if_new()
         if what in TESTED or self.read_only or what == self._told:
             return
         self._told = what
@@ -599,10 +632,28 @@ class HoracoBackend(PolledBackend):
         else:
             log.info("horaco: a dry run only: writing is not tested on a %s with firmware %s and %d ports", *what)
 
+    def _hold_if_new(self):
+        """Hold the next config, as after an adoption, when this version offers the controller more than the last one that ran:
+        what the controller then sends for it are defaults, which must not replace what the switch has."""
+        try:
+            with open(self._offers) as fh:
+                before = set(json.load(fh))
+        except (OSError, ValueError):                     # up to 0.18.0 nothing was written down
+            before = {"device-ssh", "vlan-access", "vlan-tagging"}
+        if before == self.features:
+            return
+        new = sorted(self.features - before - more.TREE)      # HORACO_STP=1 asked for those
+        if new and self.first.policy == "hold" and not self.first.held:
+            log.info("horaco: new for the controller: %s. Its config is held until it matches %s", ", ".join(new), self.host)
+            self.first.forgotten()
+        with open(self._offers, "w") as fh:
+            json.dump(sorted(self.features), fh)
+
     def _ports(self):
-        """(Port Setting page, the aggregations). The number of ports comes from the switch."""
-        page, groups = self._page("port.cgi"), trunks(self._page(TRUNKS))
-        port = ports_of(page)
+        """(Port Setting page, the aggregations with their bundled ports). The number of ports comes from the switch."""
+        page, listed = self._page("port.cgi"), self._page(TRUNKS)
+        port, groups, self._members = ports_of(page), trunks(listed), {n: m for n, (_, m, _) in groups_of(listed).items()}
+        self._static = {n: m for n, (kind, m, _) in groups_of(listed).items() if kind != "LACP" or "lacp" not in self.features}
         self._sfp |= cages(page)
         if not self.ports:
             total = max({p for p in port if isinstance(p, int)} | {p for g in groups.values() for p in g})
@@ -633,28 +684,60 @@ class HoracoBackend(PolledBackend):
 
     def read_state(self):
         page, groups = self._ports()
-        rows = table(len(self.ports), ports_of(page), stats_of(self._page(STATS)), self._macs(), groups, self._sfp)
         about = facts(self._page("info.cgi"))
         self._known(about)           # its firmware may have been updated
+        tree, system = self._tree(groups) if self._more else ({}, {})
+        rows = table(len(self.ports), ports_of(page), stats_of(self._page(STATS)), self._macs(), groups, self._sfp, tree)
+        annotate(rows, {int(name[5:]): sorted(ports) for name, ports in self._members.items()})
         up = uptime(about.get("Sys Uptime"))
-        return rows, {} if up is None else {"uptime": up}, [], {}
+        return rows, {**system, **({} if up is None else {"uptime": up})}, [], {}
+
+    def _tree(self, groups):
+        """({port: (role, state, path cost, edge)}, system()) of the spanning tree, both empty while it is off."""
+        about = facts(self._page(more.BRIDGE))
+        if about.get("Spanning Tree Status") != "Enable":
+            return {}, {}
+        out = {}
+        for i, r in more.tree_rows(self._page(more.EDGE), len(self.ports), {p: n for n, ps in groups.items() for p in ps}).items():
+            role = r[2].lower()
+            out[i] = role if role in ROLES else None, r[1].lower(), int(r[4]) if r[4].isdigit() else 0, r[9] == "True"
+        system = {}
+        if about.get("Root Port", "-") != "-" and re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", about.get("Root MAC Address", "")):
+            system["root_switch"] = about["Root MAC Address"].lower()
+        return out, system
 
     def read_config(self):
         page, groups = self._ports()
         static, text = self._page(VLANS), self.web.get(PVIDS)
         pvids = Page(text)
-        out = config(len(self.ports), ports_of(page), static, pvids, groups)
         if not self.read_only:
             self._known(facts(self._page("info.cgi")))
             self._links = {p for p, (up, _) in stats_of(self._page(STATS)).items() if up}
-        self._now, self._groups, self._hybrid = cells(page, static, pvids), groups, 'name="vlan_native"' in text
+        setting = self._more and not self.read_only
+        out = config(len(self.ports), ports_of(page), static, pvids, groups, set(self._members) - set(self._static) if setting else ())
+        self._now, self._groups, self._hybrid = cells(page, static, pvids), self._members, 'name="vlan_native"' in text
+        if setting:
+            self._groups = self._static
+            self._now = self._read_cells()
+            out = more.show_speed(more.show(out, self._now, self._sfp), self._now)
         return out
 
     def _read_cells(self):
-        return cells(self._page("port.cgi"), self._page(VLANS), self._page(PVIDS))
+        if not self._more or self.read_only:
+            return cells(self._page("port.cgi"), self._page(VLANS), self._page(PVIDS))
+        groups = groups_of(self._page(TRUNKS))
+        self._bundled = {p: name for name, (_, _, ports) in groups.items() for p in ports}
+        pages = {}
+        for path in dict.fromkeys(p for f, paths in more.PAGES.items() if f in self.features for p in paths):
+            text = self.web.get(path)
+            pages[path] = text, Page(text)
+        return {**more.expand(cells(self._page("port.cgi"), self._page(VLANS), self._page(PVIDS)), self._bundled),
+                **more.cells(pages, groups, self._bundled, len(self.ports), self.features)}
 
     def fit(self, want, notes):
         """The switch has no port names and no BPDU guard, and its spanning tree is not read: not compared."""
+        if self._more and not self.read_only:
+            return more.fit(want, self._cfg or "", self.features, self._sfp, notes)
         ports = {i: p._replace(name=None, edge="auto", guard=False, stp=True) for i, p in want.ports.items()}
         return want._replace(priority=None, ports=ports)
 
@@ -683,11 +766,13 @@ class HoracoBackend(PolledBackend):
                 out.append(f"port {up} is the uplink and its untagged VLAN would change from {live.ports[up].native} to "
                            f"{want.ports[up].native}")
         out += portcfg.protected(want, live, self.protect, "HORACO_PROTECT")
+        if self._more:
+            out += more.refused(want, live, self._now, up)
         if self._groups:
             out.append(f"ports {sorted(p for g in self._groups.values() for p in g)} are in a link aggregation: take them "
                        "out on the switch first")
         lag = [i for i, p in portcfg.parse(self._cfg or "", len(self.ports))[0].ports.items() if p.lag]
-        if lag:
+        if lag and "lacp" not in self.features:
             out.append(f"ports {lag} would be in a link aggregation, which the agent does not set")
         bare = [i for i, p in want.ports.items() if p.native is None and not p.tagged]
         if bare:
@@ -701,7 +786,7 @@ class HoracoBackend(PolledBackend):
         if names:                    # V1.x takes the name with every change of a VLAN
             out.append(f"the names of VLANs {names} are not UTF-8, and would be damaged: rename them on the switch first")
         if not out:
-            switched = [i for i, p in want.ports.items() if p.enabled != live.ports[i].enabled
+            switched = [i for i, p in want.ports.items() if (p.enabled, p.speed) != (live.ports[i].enabled, live.ports[i].speed)
                         and not speed_known(self._now["speed", i])]
             if switched:
                 out.append(f"ports {switched}: their speed setting is not one the agent knows, and switching them would "
@@ -712,10 +797,16 @@ class HoracoBackend(PolledBackend):
         return out
 
     def _steps(self, now, to, again=()):
-        return steps(now, to, len(self.ports), self._hybrid, again)
+        return steps(now, to, len(self.ports), self._hybrid, again, self._bundled)
+
+    def _goal(self, want, live, now):
+        out = goal(want, live, now)
+        if self._more:
+            more.goal(want, live, now, out, self._sfp)
+        return out
 
     def rehearse(self, want, live):
-        for page, form, _ in self._steps(self._now, goal(want, live, self._now)):
+        for page, form, _ in self._steps(self._now, self._goal(want, live, self._now)):
             log.info("translator: dry run: would send %s %s", page, urllib.parse.urlencode(form))
 
     def push(self, want, live):
@@ -726,7 +817,7 @@ class HoracoBackend(PolledBackend):
         before = self._read_cells()
         if before != self._now:      # somebody is using its web page
             return self._compare_again("changed since it was compared")
-        todo = self._steps(before, goal(want, live, before))
+        todo = self._steps(before, self._goal(want, live, before))
         log.info("translator: %d forms for %s", len(todo), self.host)
         mine, why = {}, ""
         try:
@@ -760,15 +851,30 @@ class HoracoBackend(PolledBackend):
             for k in self._last:
                 mine.setdefault(k, []).append(after.get(k))
             log.info("  %s %s", page, urllib.parse.urlencode(form))
-            self.web.send(page, form)
-            self._confirm(now, after)
+            stops = more.stops_forwarding(page, after)
+            if stops:
+                log.info("translator: spanning tree starts on %s: it may pass nothing on for half a minute", self.host)
+            try:
+                self.web.send(page, form)
+            except OSError:
+                if not stops:        # no answer gets through; what the switch runs is read below
+                    raise
+            self._confirm(page, now, after, CONFIRM_TREE if stops else CONFIRM)
             now = after
 
-    def _confirm(self, now, after):
+    def _port_shows(self, after):
+        """Whether the Port Setting page has what the last form changed."""
+        have = more.expand(cells(self._page("port.cgi"), Page(""), None), self._bundled)
+        return all(have.get(k) == after.get(k) for k in self._last)
+
+    def _confirm(self, page, now, after, seconds):
         """Until the switch runs `after`. Raises Changed at once for a setting the form was not about."""
-        end, left = time.monotonic() + CONFIRM, ""
+        end, left = time.monotonic() + seconds, ""
         while True:
             try:
+                if page == "port.cgi" and time.monotonic() < end and not self._port_shows(after):
+                    time.sleep(1)        # the only page that is late, and the switch's CPU is slow: not all of them each time
+                    continue
                 have = self._read_cells()
                 if have == after:
                     return
@@ -821,6 +927,29 @@ class HoracoBackend(PolledBackend):
         except Changed as exc:
             log.info("translator: %s: %s", self.host, exc)
         return self._undo_first is not None
+
+    # --- commands -----------------------------------------------------------------------------------------------
+    def clear_counters(self, port):
+        if not self._more or not self.apply_enabled:
+            log.info("clear-counters: not done (%s)", "a dry run, or read-only" if self._more else "not tested on this switch")
+        elif port is not None:
+            log.info("clear-counters port %d: not done, the switch clears only all ports at once", port)
+        else:
+            self.web.get(STATS)                       # logs in if need be
+            self.web.send(STATS, {"submit": "   Clear   ", "cmd": "stats"})
+            log.info("clear-counters: all ports")
+
+    def reboot(self, reply):
+        if not self.allow_reboot or not self._more:
+            log.info("restart requested: not done (%s)", "not tested on this switch" if self.allow_reboot else "HORACO_ALLOW_REBOOT=0")
+            return False
+        self.web.get("info.cgi")
+        try:
+            self.web.send(RESTART, {"cmd": "reboot"})
+        except OSError as exc:                        # it may restart before it answers
+            log.info("restart requested: no answer (%s)", exc)
+        log.info("restart requested: %s is restarting", self.host)
+        return True
 
     def _save(self):
         """To flash. None when it did not work: tried again, and until then a restart brings the old settings back."""
