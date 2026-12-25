@@ -39,6 +39,9 @@ What the controller uses from them, as far as tested:
   A 2.5G copper port is `media: "2P5GE"`, `speed_caps: 1048687`; gigabit `GE`/`1048623`; SFP+ `SFP+`/`1048928`.
   `speed_caps` is a bitmap (unifi-emu's catalog): 1 and 2 are 10 half and full, 4 and 8 100, 16 and 32 1000, 64 2.5G, 128 5G, 256
   10G, 1048576 autonegotiation.
+  10G multigigabit copper is `media: "10GE"`; a Catalyst's port that does 100M to 10G is sent with `speed_caps:
+  1049064`. The label and bits come from a reading of UniFi switch firmware, no controller has been shown them, and
+  this is **not proven on hardware**.
 - The uplink speed shown in the device list is the speed of the port flagged `is_uplink`.
 - Clients are placed on the deepest switch whose port MAC table holds their MAC.
 - Topology links come from `lldp_table`: an entry whose `chassis_id` is a known device's MAC places this device
@@ -547,7 +550,8 @@ backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device log
 `feature_caps` 68690943 (L3 routing, STP, 802.1X, storm control, isolation, port security, LACP, jumbo frames,
 DHCP snooping, IGMP snooping, advanced IGMP snooping, LLDP-MED, egress rate limit, keepalive loop protection),
 `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its `overheating`
-comes from the switch's sensors), one mirror session, channels up to half its mapped ports, 64 routed networks and
+comes from the switch's sensors), one mirror session, channels up to half its mapped ports and at most 32 (**not
+proven on hardware**), 64 routed networks and
 256 routes (`max_l3_intf`, `max_static_routes`, what a USW Pro Aggregation claims) and 64 IPv4 ACL rules
 (`max_custom_ip_acls`). Partly honoured, noted in `docs/cisco.md`: unknown-unicast storm control is logged, port
 security with no MAC leaves the port open, advanced IGMP snooping's flood-unknown-multicast is logged, a voice VLAN

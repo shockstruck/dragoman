@@ -249,6 +249,9 @@ SPEC = [
     Setting("CISCO_PW", None, "cisco", None, "Its password. Keep it in an env file.", secret=True, required=True),
     Setting("CISCO_PORTS", None, "cisco", None,
             "Port map, UniFi port 1 first, e.g. `Gi1/0/1-24,Te1/1/3-4`.", required=True),
+    Setting("CISCO_MGIG_PORTS", None, "cisco", None,
+            "The `TenGigabitEthernet` ports of `CISCO_PORTS` that are multigigabit copper, e.g. `Te1/0/37-48`: "
+            "reported as 10G copper instead of SFP+ (`docs/cisco.md`; not proven on hardware).", empty_ok=True),
     Setting("CISCO_APPLY", "0", "cisco", flag,
             "`1` applies the translated config; `0` only logs the commands it would send."),
     Setting("CISCO_SAVE", "0", "cisco", flag,
@@ -505,6 +508,11 @@ def validate(env):
         except ValueError as exc:
             errors.append(f"CISCO_PORTS={env['CISCO_PORTS']!r}: {exc}; expected e.g. Gi1/0/1-24,Te1/1/3-4")
             ports = None
+        if ports and env.get("CISCO_MGIG_PORTS"):
+            try:
+                cisco.mgig_ports(env["CISCO_MGIG_PORTS"], ports)
+            except ValueError as exc:
+                errors.append(f"CISCO_MGIG_PORTS={env['CISCO_MGIG_PORTS']!r}: {exc}")
         uplink = env.get("CISCO_UPLINK")
         if ports and uplink and int(uplink) > len(ports):
             errors.append(f"CISCO_UPLINK={uplink}: not a port in CISCO_PORTS (1-{len(ports)})")
