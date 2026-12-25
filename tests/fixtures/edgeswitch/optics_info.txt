@@ -1,0 +1,12 @@
+
+                         Link Link                                 Nominal
+                       Length Length                                   Bit
+                         50um 62.5um                                  Rate
+Port     Vendor Name      [m] [m]  Serial Number    Part Number     [Mbps] Rev  Compliance
+-------- ---------------- --- ---- ---------------- ---------------- ----- ---- ----------------
+0/1      Naqvigator       0   0    SN0001           NAV-SFP-10G-T-CI 10300 02   10GBase-SR
+0/3      FINISAR CORP.    0   0    SN0003           FTLX8571D3BCL-HP 10300 A    10GBase-SR
+0/5      DELL EMC         0   0    SN0005           WTRD1            10300 A1   10GBase-SR
+0/7      EXAMPLE          0   0    SN0007           EXAMPLE-10G-SR   10300 A    10GBase-SR
+0/10     FINISAR CORP.    0   0    SN0010           FCBG110SD1C05    10300 A    DAC
+0/11     AVAGO            0   0    SN0011           AFBR-709ASMZ-E2  10300 G4.2 10GBase-SR

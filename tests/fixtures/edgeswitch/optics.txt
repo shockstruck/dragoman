@@ -1,0 +1,11 @@
+
+                                    Output    Input
+Port      Temp  Voltage  Current     Power    Power   TX     LOS
+           [C]   [Volt]     [mA]     [dBm]    [dBm]   Fault
+--------  ----  -------  -------   -------  -------   -----  ---
+0/1        N/A      N/A      N/A       N/A      N/A   N/A    N/A
+0/3       26.1    3.283      7.4    -1.773  -35.229   No     Yes
+0/5       19.2    3.284      5.5    -3.004      N/A   No     Yes
+0/7       21.5    3.288      9.7    -3.948      N/A   No     Yes
+0/10       N/A      N/A      N/A       N/A      N/A   N/A    N/A
+0/11      36.1    3.292      5.3    -2.289   -2.369   No     No

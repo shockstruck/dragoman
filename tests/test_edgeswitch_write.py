@@ -332,6 +332,28 @@ class More(Writing):
         self.assertIs(b.apply(cfg({4: {"stp.port_mode": "disabled"}, 5: {"stp.edge": "enabled"}}, NETS[:1], 4096)), False)
         self.assertEqual((ports[4]["stp"], self.sw.run["priority"]), (True, 32768))
 
+    def test_one_answer_that_is_missing_does_not_take_spanning_tree_away(self):
+        self.sw.strike = {"show spanning-tree summary": "refuse", "show spanning-tree interface detailed 0/4": "refuse",
+                          "show spanning-tree interface detailed 3/2": "refuse"}
+        self.sw.run["ports"][4]["stp"] = False
+        b = self.backend()
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(config(nets=NETS[:1])))
+            self.assertTrue(b.apply(cfg({4: {"stp.edge": "enabled", "name": "x"}, 5: {"stp.port_mode": "disabled"}}, NETS[:1], 4096)))
+        self.assertEqual("\n".join(logs.output).count("does not say how the spanning tree of 0/4, 3/2 is set"), 1)
+        self.assertLessEqual({"stp", "stp-auto-edge"}, b.features)
+        ports = self.sw.run["ports"]
+        self.assertEqual((ports[4]["stp"], ports[4]["edgeport"], ports[4]["name"], ports[5]["stp"], self.sw.run["priority"]),
+                         (False, False, "x", False, 4096))
+
+    def test_a_switch_that_says_nothing_about_the_whole_of_it(self):
+        self.sw.strike = {"show spanning-tree summary": "refuse", "show spanning-tree": "refuse"}
+        b = self.backend()
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(config(nets=NETS[:1])))
+        self.assertNotIn("stp", b.features)
+        self.assertIn("Not understood: 'show spanning-tree summary', 'show spanning-tree'", "\n".join(logs.output))
+
     def test_firmware_that_does_not_say_how_its_spanning_tree_is_set(self):
         self.sw.strike = {f"show spanning-tree interface detailed 0/{n}": "refuse" for n in range(1, 17)}
         self.sw.run["ports"][4]["stp"] = False

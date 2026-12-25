@@ -40,6 +40,7 @@ VLANS, NETWORK = "show vlan brief", "show network"
 CONFIG = (PORTS, SWITCHPORT, DESCRIPTIONS, STATUS, LAGS, STP, STP_ACTIVE, VLANS)
 STP_SUMMARY, STP_PORT = "show spanning-tree summary", "show spanning-tree interface detailed"
 POE_PORTS, POE_STATUS = "show poe port all", "show poe status all"
+OPTICS_INFO, OPTICS = "show fiber-ports optics-info all", "show fiber-ports optics all"
 POE_OFF = 5                          # seconds without power in a power cycle
 NAME_MAX = 64
 NO_CHANNEL = 1000                    # added to UniFi's number of an aggregation the switch has no port-channel for
@@ -277,8 +278,11 @@ def tree(text):
 
 
 def bridge(summary, active):
-    """The spanning tree of the switch as a plan.State, None when it is not known."""
-    said, prio = facts(summary).get("spanning tree adminmode"), re.search(r"^Bridge Priority\.+ *(\d+)", active, re.M)
+    """The spanning tree of the switch as a plan.State, None when it is not known. Without the summary, `show spanning-tree` says it."""
+    said = facts(summary).get("spanning tree adminmode")
+    if said is None and re.match(r"(r|m)?stp$", facts(active).get("spanning tree protocol", ""), re.I):
+        said = "enabled"
+    prio = re.search(r"^Bridge Priority\.+ *(\d+)", active, re.M)
     return plan.State(plan.BRIDGE, enabled=_yes(said), priority=int(prio[1]) if prio else None) if said else None
 
 
@@ -303,6 +307,25 @@ def poe_readings(text):
         on, kind = float(watts) > 0, re.search(r"\d", r.get("class", ""))
         out[r["intf"]] = {"poe_enable": on, "poe_good": on, "poe_class": f"Class {kind[0]}" if kind else "Unknown", "poe_power": watts,
                           "poe_voltage": volts, "poe_current": amps}
+    return out
+
+
+def optics(info, readings):
+    """{port: the inform's sfp_* fields} of the modules in the cages, from `show fiber-ports optics-info all` and `show fiber-ports
+    optics all`. A module without diagnostics (a DAC cable) reads N/A."""
+    out = {}
+    # Of the four lines of headings only the last is needed, and the words of the others are not above their columns.
+    for r in table(re.sub(r"\A.*?^(?=Port )", "", info, flags=re.S | re.M)):
+        if re.fullmatch(PORT, r.get("port", "")):
+            out[r["port"]] = {"sfp_found": True, "sfp_vendor": r.get("vendor name", ""), "sfp_part": r.get("part number", r.get("part number [mbps]", "")),
+                              "sfp_serial": r.get("serial number", ""), "sfp_rev": r.get("rev", ""),
+                              "sfp_compliance": r.get("compliance", "").replace("Base", "BASE")}
+    for r in table(readings):
+        if r.get("port") in out:
+            for ours, theirs in (("temperature", "temp [c]"), ("voltage", "voltage [volt]"), ("current", "current [ma]"),
+                                 ("txpower", "output power [dbm]"), ("rxpower", "input power [dbm]")):
+                if re.fullmatch(r"-?\d+(\.\d+)?", r.get(theirs, "")):
+                    out[r["port"]][f"sfp_{ours}"] = float(r[theirs])
     return out
 
 
@@ -420,7 +443,7 @@ def config(mapped, found, named, members, trees, switched, ids):
     return portcfg.Config(out, ids)
 
 
-def rows(mapped, found, named, sfp, count, table_, trees, model):
+def rows(mapped, found, named, sfp, count, table_, trees, model, modules):
     out = []
     for idx, name in enumerate(mapped, start=1):
         i = found.get(name)
@@ -429,6 +452,8 @@ def rows(mapped, found, named, sfp, count, table_, trees, model):
             continue
         _, role, state = trees.get(name, (True, None, None))
         more = COPPER_10G if name not in sfp and "ES-16-XG" in model else {}
+        if name in sfp:
+            more = modules.get(name, {})
         out.append(polled.row(idx, named.get(name) or name, i["up"], i["speed"], name in sfp, i["full"], i["enabled"],
                               table_.get(name, []), count.get(name),
                               **polled.stp_fields(role if state else None, state, 0, False, i["up"]), **more))
@@ -453,6 +478,7 @@ class EdgeSwitchBackend(CliWriteBackend):
         self.poe = os.environ.get("EDGESWITCH_POE", "0") == "1"
         self._poe, self._budget = {}, 0      # {UniFi port: readings}, watts
         self._ids = frozenset()              # the VLANs of the switch
+        self._mute = self._told_mute = set()     # interfaces whose spanning tree is not known, and those the log named
         self._channels = None                # the port-channels of the switch, empty ones too
         if not self.read_only:
             self.limits.update(max_vlan_count=plan.MAX_VLANS, max_aggregate_sessions=6)
@@ -470,7 +496,7 @@ class EdgeSwitchBackend(CliWriteBackend):
         self._check_map()
 
     def read_state(self):
-        a = self._get(STATE + (POE_PORTS, POE_STATUS) * self.poe, STATE[:1])
+        a = self._get(STATE + (OPTICS_INFO, OPTICS) + (POE_PORTS, POE_STATUS) * self.poe, STATE[:1])
         found = ports(a[PORTS])
         self._map(found)
         if self.poe:
@@ -488,7 +514,8 @@ class EdgeSwitchBackend(CliWriteBackend):
         trees = spanning(a[STP], a[STP_ACTIVE])
         trees.update({p: trees[lag] for lag, members in lags(a[LAGS]).items() if lag in trees for p in members})
         out = rows(self.ports, found, names(a[DESCRIPTIONS], a[STATUS]), cages(found, a["show version"], a[STATUS]),
-                   counters(a[COUNTERS]), macs(a[MACS], shown), trees, a["show version"].upper())
+                   counters(a[COUNTERS]), macs(a[MACS], shown), trees, a["show version"].upper(),
+                   optics(a[OPTICS_INFO], a[OPTICS]))
         annotate(out, {int(lag[2:]): [self.ports.index(p) + 1 for p in members if p in self.ports]
                        for lag, members in lags(a[LAGS]).items()})
         return out, \
@@ -511,10 +538,18 @@ class EdgeSwitchBackend(CliWriteBackend):
         found, named = ports(a[PORTS]), names(a[DESCRIPTIONS], a[STATUS])
         self._map(found)
         trees, whole = {p: tree(a[c]) for p, c in each.items()}, bridge(a[STP_SUMMARY], a[STP_ACTIVE])
-        if each and (whole is None or any(trees[p] is None for p in self.ports if p in found)):
-            log.info("edgeswitch: %s does not say how its spanning tree is set; the controller is not offered it", self.host)
-            self.features -= {"stp", "stp-auto-edge"}
-            trees, whole = {}, None
+        if each:
+            self._mute = {p for p in each if trees[p] is None}
+            if whole is None or not set(self.ports) - self._mute:
+                log.info("edgeswitch: %s does not say how its spanning tree is set; the controller is not offered it. Not understood: %s",
+                         self.host, " and ".join([f"{STP_SUMMARY!r}, {STP_ACTIVE!r}"] * (whole is None)
+                                                 + [f"{STP_PORT!r} of every port"] * (not set(self.ports) - self._mute)))
+                self.features -= {"stp", "stp-auto-edge"}
+                trees, whole = {}, None
+            elif self._mute and self._mute != self._told_mute:
+                log.info("edgeswitch: %s does not say how the spanning tree of %s is set; left as it is", self.host,
+                         ", ".join(p for p in each if p in self._mute))
+            self._told_mute = self._mute
         self._now = states(a[SWITCHPORT], found, named, a[LAGS], a[PORTS], trees, poe_modes(a.get(POE_PORTS, "")))
         if whole and "stp" in self.features:
             self._now[plan.BRIDGE] = whole
@@ -547,6 +582,8 @@ class EdgeSwitchBackend(CliWriteBackend):
                            poe=asked.get(i, s.poe != "shutdown" if s and s.poe else None))
             if not whole:
                 p = p._replace(stp=True, edge="auto")
+            elif s and (s.lag or self.ports[i - 1]) in self._mute:
+                p = p._replace(stp=own.stp, edge=own.edge)
             elif not p.stp:          # UniFi says nothing about the edge of such a port
                 p = p._replace(edge=own.edge)
             fitted[i] = p

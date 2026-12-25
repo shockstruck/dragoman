@@ -15,7 +15,8 @@ import time
 import asyncssh
 
 HERE = os.path.join(os.path.dirname(__file__), "fixtures", "edgeswitch")
-SAME = {"show version": "version", "show environment": "environment"}     # answered from the fixture
+SAME = {"show version": "version", "show environment": "environment", "show fiber-ports optics-info all": "optics_info",
+        "show fiber-ports optics all": "optics"}     # answered from the fixture
 KEY = asyncssh.generate_private_key("ssh-rsa", key_size=2048)
 INVALID = "                 ^\n% Invalid input detected at '^' marker.\n"
 

@@ -1,8 +1,8 @@
 # Ubiquiti EdgeSwitch backend
 
-> **A starting point. Showing has run on one real switch**, an ES-16-XG on firmware 1.12.2 (issue #83). **Changing has never run on
-> a real one**, only on a simulated switch. Its commands are from Ubiquiti's command reference and forum. Read "Trying it safely" first, and
-> use a switch whose loss would not hurt.
+> **A starting point.** On a real switch, an ES-16-XG on firmware 1.12.2 (issue #83), it has shown the switch and set VLANs. **The other
+> changes have run only on a simulated switch**, with commands from Ubiquiti's command reference and forum. Read "Trying it safely"
+> first, and use a switch whose loss would not hurt.
 
 `DEVICE_BACKEND=edgeswitch` logs in to an EdgeSwitch over SSH, reads it with `show` commands, and shows it in the UniFi
 controller. With `EDGESWITCH_APPLY=1` it also sets VLANs, port names, ports on or off, spanning tree, link
@@ -65,6 +65,7 @@ point: the controller then draws the switch behind that.
 | neighbours in the topology | `show lldp remote-device all` |
 | uptime | `show sysinfo` |
 | temperature (the hottest sensor's) and fan level | `show environment` |
+| the module in an SFP cage, its temperature and light levels | `show fiber-ports optics-info all`, `show fiber-ports optics all` |
 
 The clients of a link aggregation (`show port-channel all`) are shown on its first port with a link. A command the switch
 refuses leaves its part empty and is logged once; only `show port all` is required. Errors, drops, CPU and
@@ -123,7 +124,8 @@ comes out of an aggregation gets all its own settings again. Set up the other en
 
 Not translated, and not offered to the controller: BPDU guard (the switch has it for all ports at once only), forced speeds, Restart, Reset
 Stats. VLANs that UniFi does not have stay on the switch. The controller still shows some of these settings, and shows them as applied.
-Firmware that does not answer `show spanning-tree interface detailed` keeps its spanning tree as it is, and UniFi is not offered it.
+A port whose `show spanning-tree interface detailed` the agent cannot read keeps its spanning tree as it is. When it can read none, or not
+the switch's own, UniFi is not offered spanning tree and shows every port as Non-Participant; the log names the command.
 
 A config is refused whole, with the reason in the log, when
 
@@ -169,15 +171,17 @@ With `CONTROLLER_URL` set the agent writes the switch's own settings into the co
 
 ## Proven, and not
 
-On a real ES-16-XG with firmware 1.12.2, dragoman 0.17.0 was adopted by a UniFi OS console as a `USXG` (issue #83). It showed the
-ports, the links and speeds of an SFP+ and a copper port, a client, traffic and uptime. Spanning tree stayed empty, as the
-switch refuses the port summary. Reading it from `show spanning-tree`, and the temperature and fans, came after that: both
-read that switch's output correctly, but have not run on it yet.
+On a real ES-16-XG with firmware 1.12.2, adopted by a UniFi OS console as a `USXG` (issue #83, Network 11.1.65):
+
+- **shown**: the ports, the links and speeds of SFP+ and copper ports, a client, traffic, uptime, temperature and fan level;
+- **changed**: the networks of UniFi made as VLANs, and the VLANs of a port in general mode: untagged only, tagged only, both, and back.
+  A client with tagged and untagged interfaces reached them. The commands the agent sent and the running config after them agree.
 
 The parsers read whole recordings correctly:
 
 - from that ES-16-XG on 1.12.2: `show interfaces switchport` (every port in general mode, VLAN 1 only), `show interface
-  counters`, `show mac-addr-table` and `show lldp remote-device all`;
+  counters`, `show mac-addr-table`, `show lldp remote-device all`, `show spanning-tree interface detailed` of two ports with a link,
+  and the two `show fiber-ports optics` commands;
 - from an ES-16-XG on 1.7.4, published by the Ansible project (`NOTICE`): `show interfaces status all`, `show interfaces
   description`, `show version`, `show sysinfo`, and `show interfaces switchport` with ports in general mode;
 - from a Broadcom ICOS switch, which has the same command line, published by ntc-templates (`NOTICE`): the MAC table and the
@@ -191,10 +195,11 @@ That stand-in, posing as an ES-16-XG with moving counters, was also adopted by a
 a `USXG`: it drew the twelve SFP+ and four copper ports, and showed the links, speeds, clients, neighbours, a blocked port and
 steady traffic rates as the stand-in had them.
 
-Changing has run only on a simulated ES-16-XG (`tests/edgeswitch_sim.py`), whose commands do what Ubiquiti's reference and forum say.
+The rest of the changes has run only on a simulated ES-16-XG (`tests/edgeswitch_sim.py`), whose commands do what Ubiquiti's reference and forum say.
 Network 11.1.65 (UniFi OS Server) adopted it, and these were applied, read back and set back again: a new network, a port in it with a
 name, a disabled port, an aggregation of two ports, spanning tree off and an edge port, the STP priority, and PoE off. It was also
 upgraded in place from 0.17.1 and from 0.18.0-rc.1; the upgrade itself changed nothing on the switch.
 
-Not proven: any change on a real switch, any other real model, a port-channel with members, ports in access and trunk mode, PoE, seeding with
+Not proven on a real switch: names, ports on or off, spanning tree (also showing it in UniFi), saving, taking a change back, any other
+model, a port-channel with members, ports in access and trunk mode, PoE, seeding with
 `CONTROLLER_URL`, and the drawing of the other models above.

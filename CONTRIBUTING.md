@@ -93,8 +93,8 @@ at the top. These exist and need somebody with the hardware:
   comes first.
 - **Brocade and Ruckus ICX** (`docs/fastiron.md`): showing has run on one ICX7250, changing on a simulated switch only. A report of a
   change on a real one, on a port that does not matter, comes first, then link aggregation and port speeds.
-- **Ubiquiti EdgeSwitch** (`docs/edgeswitch.md`): showing has run on one ES-16-XG, changing on a simulated switch only. A report of a
-  change on a port that does not matter comes first, then reports from other models, then PoE readings.
+- **Ubiquiti EdgeSwitch** (`docs/edgeswitch.md`): one ES-16-XG has been shown and had its VLANs set. Reports of the other changes, on a
+  port that does not matter, come first, then reports from other models, then PoE.
 - **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`). Setting VLANs on them needs somebody with
   the switch, to see what each model accepts and what undoes a change that cuts the agent off.
 - **OpenWrt switches** (`docs/switch.md`): the on-switch agent reads the ports and features of any switch with a DSA driver,

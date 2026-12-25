@@ -21,7 +21,8 @@ ANSWERS = {"show port all": "port", "show interfaces description": "description"
            "show port-channel all": "lag", "show interfaces switchport": "switchport", "show interface counters": "counters",
            "show mac-addr-table": "mac", "show spanning-tree mst port summary 0 all": "stp",
            "show lldp remote-device all": "lldp", "show sysinfo": "sysinfo", "show version": "version",
-           "show vlan brief": "vlan", "show spanning-tree": "spanning", "show environment": "environment"}
+           "show vlan brief": "vlan", "show spanning-tree": "spanning", "show environment": "environment",
+           "show fiber-ports optics-info all": "optics_info", "show fiber-ports optics all": "optics"}
 
 
 def text(name):
@@ -102,6 +103,18 @@ Interface RemID    Chassis ID                            Port ID                
         self.assertEqual(edgeswitch.environment(text("environment").partition("Fan Duty")[0]),
                          {"has_temperature": True, "general_temperature": 42})
         self.assertEqual(edgeswitch.environment(""), {})
+
+    def test_optics(self):
+        got = edgeswitch.optics(text("optics_info"), text("optics"))
+        self.assertEqual(list(got), ["0/1", "0/3", "0/5", "0/7", "0/10", "0/11"])
+        self.assertEqual(got["0/11"], {
+            "sfp_found": True, "sfp_vendor": "AVAGO", "sfp_part": "AFBR-709ASMZ-E2", "sfp_serial": "SN0011", "sfp_rev": "G4.2",
+            "sfp_compliance": "10GBASE-SR", "sfp_temperature": 36.1, "sfp_voltage": 3.292, "sfp_current": 5.3, "sfp_txpower": -2.289,
+            "sfp_rxpower": -2.369})
+        self.assertEqual(got["0/10"], {"sfp_found": True, "sfp_vendor": "FINISAR CORP.", "sfp_part": "FCBG110SD1C05", "sfp_serial": "SN0010",
+                                       "sfp_rev": "A", "sfp_compliance": "DAC"})
+        self.assertEqual((got["0/5"]["sfp_txpower"], "sfp_rxpower" in got["0/5"]), (-3.004, False))
+        self.assertEqual(edgeswitch.optics("", text("optics")), {})
 
     def test_vlans_of_every_mode(self):
         got = edgeswitch.switchport(text("switchport"))
@@ -249,6 +262,9 @@ class Reading(unittest.TestCase):
         self.assertEqual([r["mac_table_count"] for r in rows[:5]], [1, 0, 2, 0, 0])   # the aggregation's on its first port
         self.assertEqual((rows[0]["name"], rows[1]["name"], rows[0]["rx_bytes"]), ("nas", "0/2", 765022677409544))
         self.assertNotIn("rx_errors", rows[0])
+        # A module without a link, an empty cage, a link the module list does not have, a copper port
+        self.assertEqual([rows[i].get("sfp_found") for i in (4, 5, 1, 13)], [True, False, True, None])
+        self.assertEqual((rows[2]["sfp_vendor"], rows[2]["sfp_temperature"]), ("FINISAR CORP.", 26.1))
         self.assertEqual((len(lldp), system["uptime"], env["general_temperature"]), (2, 15102051, 42))
 
     def test_firmware_that_refuses_the_spanning_tree_summary(self):
@@ -290,6 +306,7 @@ class Reading(unittest.TestCase):
         self.assertIn("show version: % Invalid input detected", "\n".join(logs.output))
         self.assertEqual((rows[0]["up"], rows[0]["speed"], rows[0]["name"], system, lldp), (True, 10000, "0/1", {}, []))
         self.assertNotIn("rx_bytes", rows[0])
+        self.assertNotIn("sfp_vendor", rows[0])
         self.assertIsNone(b.read_config().vlans)
         with self.assertRaisesRegex(ValueError, "show port all: % Invalid input"):
             self.backend(Switch(refuse=("show port all",))).read_state()
