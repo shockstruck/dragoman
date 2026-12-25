@@ -47,6 +47,7 @@ SNOOP, SNOOP_VLAN = "show igmpsnooping", "show igmpsnooping {}"
 SNOOP_MAX = 64                       # VLANs: each is asked for on its own, every minute
 KINDS = {"bcast": "broadcast", "mcast": "multicast", "ucast": "unicast"}
 KEY_WAIT = 3                         # seconds to see whether an answer of one key was enough
+SHAPE = "show interfaces cos-queue"   # of one port
 POE_OFF = 5                          # seconds without power in a power cycle
 NAME_MAX = 64
 NO_CHANNEL = 1000                    # added to UniFi's number of an aggregation the switch has no port-channel for
@@ -67,6 +68,7 @@ class Writer(Cli):
                          r"|switchport trunk allowed vlan (?:all|\d+(?:,\d+)*)|(?:addport|deleteport) 3/\d+|(?:no )?port lacpmode"
                          r"|(?:no )?port-channel static|(?:no )?spanning-tree(?: port mode| edgeport| auto-edge)?"
                          r"|spanning-tree mst priority 0 \d+|poe opmode (?:auto|shutdown)"
+                         r"|speed (?:10|100|1000|10G|40G) (?:full|half)-duplex|auto-negotiate|traffic-shape \d+|no traffic-shape"
                          r"|(?:no )?switchport protected 0|(?:no )?set igmp(?: \d+)?|clear counters(?: 0/\d+)?|reload"
                          r"|storm-control (?:broad|multi|uni)cast (?:level|rate) \d+|no storm-control (?:broad|multi|uni)cast (?:level|rate)"
                          r"|(?:no )?vlan tagging \d+|vlan pvid \d+|vlan participation (?:include|exclude|auto) \d+"
@@ -342,6 +344,18 @@ def storms(text):
     return out
 
 
+def held(mode):
+    """The speed a port is held to, as plan.State has it, from the Physical Mode of `show port all`: "Auto", "Auto D", "10G Full"."""
+    m = re.match(r"(\d+)(G?) (Full|Half)", mode, re.I)
+    return f"{int(m[1]) * (1000 if m[2] else 1)} {m[3].lower()}" if m else ""
+
+
+def shaping(text):
+    """The egress limit in percent from `show interfaces cos-queue` of a port; None when it does not say, or in another unit."""
+    m = re.fullmatch(r"(\d{1,3}) *(%|percent)?", facts(text).get("interface shaping rate", ""), re.I)
+    return int(m[1]) if m and int(m[1]) <= 100 else None
+
+
 def load(text):
     """The inform's CPU and memory from `show process cpu`: the last five seconds, and bytes."""
     out = {}
@@ -401,9 +415,10 @@ def channels(text):
     return {r["log. intf"]: r.get("type", "").lower().startswith("sta") for r in table(text) if re.fullmatch(LAG, r.get("log. intf", ""))}
 
 
-def states(text, found, named, lag_text="", port_text="", trees=None, poe=None, storm=None):
+def states(text, found, named, lag_text="", port_text="", trees=None, poe=None, storm=None, shape=None):
     """{port or port-channel: plan.State}, for the outputs of `show interfaces switchport`, ports(), names(), `show port-channel
-    all`, `show port all`, {port: tree()}, poe_modes() and storms()."""
+    all`, `show port all`, {port: tree()}, poe_modes(), storms() and {port:
+    shaping()}."""
     static, lag_of = channels(lag_text), {p: lag for lag, ps in lags(lag_text).items() for p in ps}
     raw = {r["intf"]: r for r in table(port_text) if "intf" in r}
     def ids(said, name):
@@ -428,8 +443,15 @@ def states(text, found, named, lag_text="", port_text="", trees=None, poe=None, 
             named.get(port, "") if port in found else "", vid("access mode vlan"), vid("trunking mode native vlan"),
             allowed if allowed == portcfg.ALL else frozenset(allowed), _yes(said.get("trunking mode native vlan tagging", "")), stp, edge,
             lag_of.get(port, ""), port not in found or _yes(raw.get(port, {}).get("lacp mode", "enable")), static.get(port, False),
-            (poe or {}).get(port, ""), None, _yes(said.get("protected port", "")), (storm or {}).get(port, frozenset()))
+            (poe or {}).get(port, ""), None, _yes(said.get("protected port", "")), (storm or {}).get(port, frozenset()),
+            held(raw.get(port, {}).get("physical mode", "")), (shape or {}).get(port) or 0, _line(found.get(port)))
     return out
+
+
+def _line(port):
+    """The rate in Mbit/s an egress limit is a share of: the link's. Without one it is taken for a gigabit: worked out for more, the
+    limit would be far too low on a slower link until it is compared again."""
+    return 0 if port is None else port["speed"] if port["up"] and port["speed"] else 1000
 
 
 def switchport(text):
@@ -488,7 +510,9 @@ def running(mapped, found, now, switched, ids, storm):
             odd = f"a special port ({kind})"
         out[idx] = portcfg.Port(enabled=s.enabled, name=portcfg.clean_name(s.name), native=native, tagged=tagged, edge=now[carrier].edge,
                                 stp=now[carrier].stp, lag=int(s.lag[2:]) if s.lag else None, poe=s.poe != "shutdown" if s.poe else None,
-                                isolated=now[carrier].protected, storm=s.storm if storm else None, odd=odd)
+                                isolated=now[carrier].protected, storm=s.storm if storm else None,
+                                speed=(int(s.speed.split()[0]), s.speed.endswith("full")) if s.speed else None, egress=s.shape * s.line * 10,
+                                odd=odd)
     b = now.get(plan.BRIDGE)
     whole = plan.SNOOPING in now
     return portcfg.Config(out, ids, stp=b.enabled if b else True, priority=b.priority if b else None, snoop=frozenset(
@@ -534,7 +558,7 @@ class EdgeSwitchBackend(CliWriteBackend):
     cli = Cli
     prefix, writer, plan, save_command = "EDGESWITCH", Writer, plan, "write memory confirm"
     features = frozenset({"device-ssh", "vlan-access", "vlan-tagging", "stp", "stp-auto-edge", "lacp", "isolation",
-                          "storm-control", "storm-control-percent", "igmp-snooping"})
+                          "storm-control", "storm-control-percent", "igmp-snooping", "port-speed", "egress-rate-limit"})
     optional = frozenset({"igmp-snooping"})
 
     def __init__(self, state_dir, mac=None):
@@ -607,8 +631,9 @@ class EdgeSwitchBackend(CliWriteBackend):
             self._channels = tuple(channels(a[LAGS]))
         each = {p: f"{STP_PORT} {p}" for p in (*self.ports, *self._channels)} if "stp" in self.features else {}
         snooping = "igmp-snooping" in self.features
+        shapes = {p: f"{SHAPE} {p}" for p in self.ports} if "egress-rate-limit" in self.features else {}
         a = self._get((PORTS, SWITCHPORT, DESCRIPTIONS, STATUS, LAGS, VLANS, NETWORK, STP_SUMMARY, STP_ACTIVE) + (POE_PORTS,) * self.poe
-                      + (STORM,) * ("storm-control" in self.features) + (SNOOP,) * snooping
+                      + (STORM,) * ("storm-control" in self.features) + (SNOOP,) * snooping + tuple(shapes.values())
                       + tuple(SNOOP_VLAN.format(v) for v in sorted(self._ids)) * snooping + tuple(each.values()), CONFIG[:2])
         found, named = ports(a[PORTS]), names(a[DESCRIPTIONS], a[STATUS])
         self._map(found)
@@ -625,8 +650,12 @@ class EdgeSwitchBackend(CliWriteBackend):
                 log.info("edgeswitch: %s does not say how the spanning tree of %s is set; left as it is", self.host,
                          ", ".join(p for p in each if p in self._mute))
             self._told_mute = self._mute
+        shape = {p: shaping(a[c]) for p, c in shapes.items() if p in found}
+        if None in shape.values():
+            self._withdraw({"egress-rate-limit"}, shapes[next(p for p, s in shape.items() if s is None)])
+            shape = {}
         self._now = states(a[SWITCHPORT], found, named, a[LAGS], a[PORTS], trees, poe_modes(a.get(POE_PORTS, "")),
-                           storms(a.get(STORM, "")))
+                           storms(a.get(STORM, "")), shape)
         if whole and "stp" in self.features:
             self._now[plan.BRIDGE] = whole
         self._channels = tuple(channels(a[LAGS]))
@@ -675,6 +704,9 @@ class EdgeSwitchBackend(CliWriteBackend):
             if p.lag:
                 groups.setdefault(p.lag, []).append(self.ports[i - 1])
         channel = plan.assign(groups, self._now)
+        up = self._now.get(self.ports[self.uplink - 1]) if self.uplink else None
+        # The uplink, and what is in an aggregation with it
+        lifeline = {p for p, s in self._now.items() if up and (s is up or s.lag and s.lag == up.lag)}
         for i, p in want.ports.items():
             s = self._now.get(self.ports[i - 1])
             name = re.sub(r"['!|]", "", p.name or "")[:NAME_MAX].strip()
@@ -684,6 +716,8 @@ class EdgeSwitchBackend(CliWriteBackend):
                            lag=int(channel[p.lag][2:]) if p.lag in channel else NO_CHANNEL + p.lag if p.lag else None,
                            storm=storm.get(i, frozenset()) if "storm-control" in self.features else None,
                            poe=asked.get(i, s.poe != "shutdown" if s and s.poe else None))
+            if s:
+                p = p._replace(speed=self._speed(i, p, s, self.ports[i - 1] in lifeline, notes), egress=self._egress(i, p, s, notes))
             if not whole:
                 p = p._replace(stp=True, edge="auto")
             elif s and (s.lag or self.ports[i - 1]) in self._mute:
@@ -698,6 +732,35 @@ class EdgeSwitchBackend(CliWriteBackend):
 
     def cannot(self, want, live):
         return plan.refusals(self.ports, want, live, self._now, self.uplink, self._up, self._management)
+
+    @staticmethod
+    def _speed(i, p, s, lifeline, notes):
+        """The speed to hold port i to, None to negotiate it. A wrong one takes the link down, so the uplink keeps its own."""
+        has = (int(s.speed.split()[0]), s.speed.endswith("full")) if s.speed else None
+        if p.speed == has:
+            return has
+        words = f"{p.speed[0]} Mbit/s {'full' if p.speed[1] else 'half'} duplex" if p.speed else "automatic"
+        if lifeline:
+            notes.append(f"port {i}: speed {words} is NOT set, as this is the uplink and a wrong one would cut the agent off: set it on the switch")
+            return has
+        if p.speed and p.speed[0] not in plan.SPEEDS:
+            notes.append(f"port {i}: speed {words} is not one the switch has; left as it is")
+            return has
+        if p.speed:
+            notes.append(f"port {i}: WARNING: held to {words}. The link goes down if the module, the cable or the other end cannot do it")
+        return p.speed
+
+    def _egress(self, i, p, s, notes):
+        """The egress limit of port i in kbit/s that the switch can have: a whole percent of the line rate."""
+        if not p.egress or "egress-rate-limit" not in self.features:
+            return 0
+        if i not in self._up and s.shape and s.shape in {plan.percent(p.egress, line) for line in plan.SPEEDS}:
+            return s.shape * s.line * 10          # worked out for the link it had
+        gets = plan.percent(p.egress, s.line) * s.line * 10
+        if gets != p.egress:
+            notes.append(f"port {i}: egress limit {p.egress} kbit/s is set as {f'{gets} kbit/s' if gets else 'none'}: the switch has whole percents of "
+                         f"the line rate, {s.line} Mbit/s, only")
+        return gets
 
     def _asked_storm(self, notes):
         """{UniFi port: its storm control} as the controller's config has it."""

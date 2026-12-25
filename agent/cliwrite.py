@@ -142,21 +142,29 @@ class CliWriteBackend(CliBackend):
         for command in self._steps(self._now, to, make):
             log.info("translator: dry run: would send %s", command)
 
-    async def _type(self, commands, timeout):
+    async def _type(self, commands, timeout, lenient=False):
         said = ""
         async with self._login(self.writer) as cli:
             cli.timeout = timeout
             for c in commands:
                 log.info("  %s", c)
-                said = (await cli.run(c)).strip()
+                try:
+                    said = (await cli.run(c)).strip()
+                except CliError as exc:
+                    # What follows a refused `interface` would be typed in the wrong mode, where it may mean the whole switch.
+                    if not lenient or c.startswith(("configure", "interface", "vlan ")):
+                        raise
+                    log.info("  %s", exc)
+                    continue
                 if said:             # most commands say nothing; what it does say is not known to be an error
                     log.info("  the switch: %s", " / ".join(said.split("\n"))[:300])
         return said
 
-    def _send(self, commands, timeout=clishell.TIMEOUT):
-        """Type `commands` in one login; the answer to the last. Raises one of polled.ERRORS."""
+    def _send(self, commands, timeout=clishell.TIMEOUT, lenient=False):
+        """Type `commands` in one login; the answer to the last. Raises one of polled.ERRORS. `lenient` goes on after a refused one:
+        for taking a change back, where one setting that stays must not keep the others from going."""
         try:
-            return asyncio.run(self._type(commands, timeout))
+            return asyncio.run(self._type(commands, timeout, lenient))
         except asyncssh.Error as exc:
             raise ConnectionError(str(exc) or type(exc).__name__) from None
 
@@ -224,7 +232,7 @@ class CliWriteBackend(CliBackend):
         drop = (made & (live.vlans or frozenset())) - used
         commands = self._steps(now, to, drop=drop)
         if commands:
-            self._send(commands)
+            self._send(commands, lenient=True)
             self._read_back()
         if not self.plan.same({p: self._now[p] for p in touched}, {p: before[p] for p in touched}):
             log.info("WARNING: %s does not run all of its old settings yet; tried again later", self.host)

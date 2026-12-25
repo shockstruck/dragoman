@@ -32,7 +32,7 @@ def interface(**more):
 def fresh(poe=()):
     """The settings after a factory reset."""
     return {"vlans": {1: "default"}, "management": 1, "stp": True, "priority": 32768, "igmp": False, "snoop": set(),
-            "ports": {n: interface(lag=0, lacp=True, **{"poe": "Auto"} if n in poe else {}) for n in range(1, 17)},
+            "ports": {n: interface(lag=0, lacp=True, speed="", shape=0, **{"poe": "Auto"} if n in poe else {}) for n in range(1, 17)},
             "lags": {n: interface(static=False) for n in range(1, 7)}}
 
 
@@ -212,6 +212,12 @@ class EdgeSwitch:
             p["lag"] = int(m[2]) if m[1] == "addport" else 0
             if m[1] == "deleteport":
                 p.update(copy.deepcopy(self.leaves))
+        elif (m := re.fullmatch(r"speed (100|1000|10G) (full|half)-duplex", cmd)) and "speed" in p:
+            p["speed"] = f"{m[1]} {m[2].capitalize()}"
+        elif cmd == "auto-negotiate" and "speed" in p:
+            p["speed"] = ""
+        elif (m := re.fullmatch(r"traffic-shape (\d+)|no traffic-shape", cmd)) and "shape" in p:
+            p["shape"] = int(m[1] or 0)
         elif re.fullmatch(r"(no )?switchport protected 0", cmd):
             p["protected"] = on
         elif m := re.fullmatch(r"storm-control (broad|multi|uni)cast (level|rate) (\d+)", cmd):
@@ -255,8 +261,8 @@ class EdgeSwitch:
 Intf      Type   Mode      Mode       Status     Status Trap    Mode   Mode
 --------- ------ --------- ---------- ---------- ------ ------- ------ -------
 """
-            return head + "".join(f"0/{n:<7} {'PC Mbr' if p['lag'] else '':<6} {'Enable' if p['on'] else 'Disable':<9} Auto D     "
-                                  f"{('10G Full' if n < 13 else '1000 Full') if link[n] else '':<10} "
+            return head + "".join(f"0/{n:<7} {'PC Mbr' if p['lag'] else '':<6} {'Enable' if p['on'] else 'Disable':<9} {p['speed'] or 'Auto D':<10} "
+                                  f"{(p['speed'] or ('10G Full' if n < 13 else '1000 Full')) if link[n] else '':<10} "
                                   f"{'Up' if link[n] else 'Down':<6} Enable  {'Enable' if p['lacp'] else 'Disable':<6} Disable\n"
                                   for n, p in ports.items()) + "".join(
                 f"3/{n:<14} {'Enable' if p['on'] else 'Disable':<9} {'':<21} {'Up' if lag_up[n] else 'Down':<6} Enable  N/A    N/A\n"
@@ -306,6 +312,10 @@ Intf      Type   Mode      Mode       Status     Status Trap    Mode   Mode
                                 for k in ("broad", "multi", "uni"))
             return ("\n        Bcast   Bcast    Mcast   Mcast    Ucast   Ucast\n Intf   Mode    Level    Mode    Level    Mode    Level\n"
                     "------  ------- -------- ------- -------- ------- --------\n" + "".join(f"0/{n:<5} {cells(p)}\n" for n, p in ports.items()))
+        if m := re.fullmatch(r"show interfaces cos-queue 0/(\d+)", cmd):
+            return (f"\nInterface...................................... 0/{m[1]}\nInterface Shaping Rate......................... {ports[int(m[1])]['shape']}\n"
+                    "WRED Decay Exponent............................ 9\n\nQueue Id  Min. Bandwidth  Max. Bandwidth  Scheduler Type\n"
+                    "--------  --------------  --------------  --------------\n0         0               0               Weighted\n")
         if cmd == "show igmpsnooping":
             return (f"\nAdmin Mode..................................... {'Enable' if self.run['igmp'] else 'Disable'}\n"
                     "Multicast Control Frame Count.................. 0\nInterfaces Enabled for IGMP Snooping........... None\n")

@@ -466,6 +466,76 @@ class More(Writing):
         self.assertTrue(b.apply(config(nets=NETS[:1])))
         self.assertFalse(self.sw.run["ports"][4]["protected"])
 
+    def test_a_forced_speed(self):
+        def forced(speed, duplex="enabled"):
+            return {"autoneg": "disabled", "speed": str(speed), "duplex": duplex}
+        b, ports = self.ready(), self.sw.run["ports"]
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(config({4: forced(10000), 13: forced(10000), 14: forced(100, "disabled"), 5: forced(2500)}, NETS[:1])))
+        said = "\n".join(logs.output)
+        self.assertEqual([ports[n]["speed"] for n in (4, 5, 13, 14)], ["10G Full", "", "", "100 Half"])
+        for words in ("port 4: WARNING: held to 10000 Mbit/s full duplex", "port 13: speed 10000 Mbit/s full duplex is NOT set, as this is the uplink",
+                      "port 5: speed 2500 Mbit/s full duplex is not one the switch has"):
+            self.assertIn(words, said)
+        typed = len(self.sw.typed)
+        self.assertTrue(b.apply(config({4: forced(10000), 13: forced(10000), 14: forced(100, "disabled"), 5: forced(2500)}, NETS[:1])))
+        self.assertEqual(len(self.sw.typed), typed)
+        ports[13]["speed"] = "10G Full"                     # set on the switch: it stays when UniFi says automatic
+        self.assertTrue(b.apply(config({14: forced(100, "disabled")}, NETS[:1])))
+        self.assertEqual([ports[n]["speed"] for n in (4, 13, 14)], ["", "10G Full", "100 Half"])
+
+    def test_the_speed_of_every_port_beside_the_uplink_is_left_alone(self):
+        ports = self.sw.run["ports"]
+        ports[12]["lag"], ports[13]["lag"], self.sw.up = 2, 2, {12, 13}
+        slow = {"autoneg": "disabled", "speed": "1000", "duplex": "enabled"}
+        b = self.backend()
+        self.assertIs(b.apply(config({12: LAG, 13: LAG}, NETS[:1])), True)
+        self.assertIs(b.apply(config({12: {**LAG, **slow}, 13: {**LAG, **slow}}, NETS[:1])), True)
+        self.assertEqual((ports[12]["speed"], ports[13]["speed"], self.sw.typed), ("", "", []))
+
+    def test_a_speed_that_does_not_go_back_does_not_keep_the_rest(self):
+        b, ports = self.ready(), self.sw.run["ports"]
+        self.sw.strike = {"auto-negotiate": "refuse", "vlan pvid 20": "ignore"}
+        fast = {"autoneg": "disabled", "speed": "1000", "duplex": "enabled"}
+        self.assertIs(b.apply(config({4: {**VLAN20, **fast}, 5: {"status": "disabled", **fast}}, NETS)), False)
+        self.assertEqual((self.carried(4), ports[5]["on"], set(self.sw.run["vlans"])), ((1, set()), True, {1}))
+        self.assertEqual((ports[4]["speed"], ports[5]["speed"]), ("1000 Full", "1000 Full"))
+        self.sw.strike = {}
+        self.assertTrue(b.apply(config(nets=NETS[:1])))         # not stuck, and it gets there with the next config
+        self.assertEqual((ports[4]["speed"], ports[5]["speed"]), ("", ""))
+
+    def test_undo_goes_on_after_a_refused_setting_but_not_after_a_refused_interface(self):
+        b = self.ready()
+        self.sw.strike = {"auto-negotiate": "refuse", "interface 0/5": "refuse"}
+        b._send(["configure", "interface 0/4", "auto-negotiate", "shutdown", "exit", "exit"], lenient=True)
+        self.assertFalse(self.sw.run["ports"][4]["on"])
+        for lenient in (True, False):
+            with self.assertRaises(edgeswitch.CliError):
+                b._send(["configure", "interface 0/5", "shutdown"], lenient=lenient)
+        with self.assertRaises(edgeswitch.CliError):
+            b._send(["configure", "interface 0/4", "auto-negotiate", "no shutdown"])
+        self.assertEqual((self.sw.typed[-1], self.sw.run["ports"][4]["on"]), ("auto-negotiate", False))
+
+    def test_an_egress_limit_in_whole_percents(self):
+        b, ports = self.ready(), self.sw.run["ports"]
+        ask = lambda **kbps: config({int(n[1:]): {"egress_rate_limit_kbps": str(v)} for n, v in kbps.items()}, NETS[:1])
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertTrue(b.apply(ask(p5=250000, p6=50000, p13=9999999)))       # no link, 10G and 1G
+        self.assertEqual([ports[n]["shape"] for n in (5, 6, 13)], [25, 1, 0])
+        said = "\n".join(logs.output)
+        self.assertIn("port 6: egress limit 50000 kbit/s is set as 100000 kbit/s", said)
+        self.assertIn("port 13: egress limit 9999999 kbit/s is set as none", said)
+        self.assertNotIn("port 5: egress limit", said)
+        self.sw.up.add(5)                                       # 10G comes up: a quarter of that is ten times as much
+        self.assertTrue(b.apply(ask(p5=250000, p6=50000)))
+        self.assertEqual(ports[5]["shape"], 2)
+        self.sw.up.discard(5)                                   # and what was right for the link is kept without it
+        typed = len(self.sw.typed)
+        self.assertTrue(b.apply(ask(p5=250000, p6=50000)))
+        self.assertEqual(len(self.sw.typed), typed)
+        self.assertTrue(b.apply(config(nets=NETS[:1])))
+        self.assertEqual([ports[n]["shape"] for n in (5, 6)], [0, 0])
+
     def snooping(self, *vlans, querier=False):
         """A config with networks 20 and 30, IGMP snooping on in some of its VLANs."""
         return config() + "".join(f"\nswitch.vlan.{n}.igmp_snooping={str(v in vlans).lower()}" + f"\nswitch.vlan.{n}.igmp_querier_status=true" * querier
@@ -494,7 +564,8 @@ class More(Writing):
         self.assertEqual((self.sw.run["snoop"], set(self.sw.run["vlans"]), self.sw.run["igmp"]), (set(), {1}, False))
 
     def test_what_the_switch_does_not_say_is_not_offered_and_the_rest_works(self):
-        cases = (("show storm-control all", "storm-control"), ("show igmpsnooping", "igmp-snooping"), ("show igmpsnooping 1", "igmp-snooping"))
+        cases = (("show storm-control all", "storm-control"), ("show igmpsnooping", "igmp-snooping"), ("show igmpsnooping 1", "igmp-snooping"),
+                 ("show interfaces cos-queue 0/3", "egress-rate-limit"))
         for n, (command, feature) in enumerate(cases):
             with self.subTest(command):
                 self.sw.strike = {command: "refuse"}

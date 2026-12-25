@@ -121,7 +121,7 @@ What you can set from UniFi. The show-only switches are left out.
 | VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Port names | ✅ | ✅ | ✅ | ✅ | – | – | ✅ | ✅ | ✅ |
-| Port speed | ✅ | ✅ | – | – | – | some | – | – | – |
+| Port speed | ✅ | ✅ | – | – | – | some | – | ✅ | – |
 | Spanning tree | ✅ | ✅ | ✅ | ✅ | – | some | ✅ | ✅ | ✅ |
 | Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ |
 | Loop protection | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ |
@@ -130,7 +130,7 @@ What you can set from UniFi. The show-only switches are left out.
 | Port isolation | ✅ | ✅ | – | – | – | some | – | ✅ | ✅ |
 | Port mirroring | ✅ | ✅ | – | – | – | some | – | – | – |
 | Storm control | ✅ | ✅ | – | – | – | some | – | ✅ | – |
-| Egress rate limits | ✅ | ✅ | – | – | – | some | – | – | – |
+| Egress rate limits | ✅ | ✅ | – | – | – | some | – | ✅ | – |
 | Jumbo frames | ✅ | ✅ | – | – | – | – | – | – | – |
 | DHCP snooping | ✅ | ✅ | – | – | – | – | – | – | – |
 | Port security | ✅ | ✅ | – | – | – | – | – | – | – |

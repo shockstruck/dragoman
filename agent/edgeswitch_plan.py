@@ -15,6 +15,7 @@ import portcfg
 
 MAX_VID, MAX_VLANS, MAX_MEMBERS = 4093, 255, 8
 BRIDGE, SNOOPING, VLAN = "bridge", "snooping", "vlan"
+SPEEDS = {10: "10", 100: "100", 1000: "1000", 10000: "10G", 40000: "40G"}
 GROUP = 0                       # the protected ports group that UniFi's port isolation uses
 ACCEPT = {"all": "all", "tagged": "vlanonly", "untagged": "admituntaggedonly"}
 EDGE = {"enabled": ["spanning-tree edgeport"], "auto": ["no spanning-tree edgeport", "spanning-tree auto-edge"],
@@ -43,11 +44,15 @@ class State(NamedTuple):
     priority: Optional[int] = None  # BRIDGE only
     protected: bool = False         # port isolation
     storm: frozenset = frozenset()  # as portcfg.Port has it
+    speed: str = ""                 # what it is held to, "10000 full"; empty: negotiated
+    shape: int = 0                  # egress limit in percent of the line rate, 0: none
+    line: int = 0                   # that rate in Mbit/s
 
     def settled(self):
         """The part to compare: a name may come back shortened, forbidden VLANs change nothing by themselves, the VLANs of another
-        mode than the port's do nothing, and neither do those of a port in an aggregation."""
-        out = self._replace(forbidden=frozenset(), name="")
+        mode than the port's do nothing, and neither do those of a port in an aggregation. A speed that does not go back must not
+        keep the agent from everything else."""
+        out = self._replace(forbidden=frozenset(), name="", speed="", line=0)
         if self.lag:
             return out._replace(mode="", stp=True, edge="auto", protected=False, **NO_GENERAL, **NO_ACCESS, **NO_TRUNK)
         return out._replace(lacp=True, **{} if self.mode == "general" else NO_GENERAL, **{} if self.mode == "access" else NO_ACCESS,
@@ -100,6 +105,12 @@ def vlans_differ(want, live):
     return (want.native, want.tagged) != (live.native, live.tagged) or bool(live.odd)
 
 
+def percent(kbps, line):
+    """An egress limit as the switch has it, in whole percents of the `line` rate in Mbit/s. 0: none."""
+    share = max(1, round(kbps / (line * 10))) if kbps and line else 0
+    return share if share < 100 else 0
+
+
 def with_vlans(s, native, tagged, every):
     """State `s` with these VLANs; `every` are the VLANs of the switch, those about to be made included."""
     if s.mode == "access" and native and not tagged:
@@ -125,7 +136,8 @@ def goal(mapped, want, live, now):
         channel = f"3/{w.lag}" if w.lag else ""
         poe = s.poe if w.poe is None or not s.poe or w.poe == (s.poe != "shutdown") else "auto" if w.poe else "shutdown"
         s = s._replace(enabled=w.enabled, name=w.name or s.name, lag=channel, lacp=s.lacp or bool(channel), poe=poe,
-                       storm=s.storm if w.storm is None else w.storm)
+                       storm=s.storm if w.storm is None else w.storm, speed=f"{w.speed[0]} {'full' if w.speed[1] else 'half'}" if w.speed else "",
+                       shape=percent(w.egress, s.line))
         if channel:
             out[port] = s
             if channel in done:      # UniFi gives every port of an aggregation the same settings
@@ -213,6 +225,11 @@ def port_steps(a, b, every=frozenset()):
     kinds = {x.split()[0] for x in b.storm}
     out += [f"no storm-control {x.rpartition(' ')[0]}" for x in sorted(a.storm - b.storm) if x.split()[0] not in kinds]
     out += [f"storm-control {x}" for x in sorted(b.storm - a.storm)]
+    if b.shape != a.shape:
+        out.append(f"traffic-shape {b.shape}" if b.shape else "no traffic-shape")
+    if b.speed != a.speed:
+        mbps, _, duplex = b.speed.partition(" ")
+        out.append(f"speed {SPEEDS[int(mbps)]} {duplex}-duplex" if b.speed else "auto-negotiate")
     if a.lacp != b.lacp:
         out.append("port lacpmode" if b.lacp else "no port lacpmode")
     if b.lag and a.lag != b.lag:
