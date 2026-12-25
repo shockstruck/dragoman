@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tests.test_telemetry import rc_for
+from tests.test_telemetry import load, rc_for
 import cisco
+import cisco_telemetry as tel
 import settings
 
 PORTS = "Gi1/0/1-36,Te1/0/37-48,Te1/1/1-4"
@@ -59,6 +60,32 @@ class PortTableTest(unittest.TestCase):
     def test_a_named_port_drops_a_module_the_switch_reports_for_it(self):
         row = backend(FIXTURE_PORTS, "Te1/1/3").table()[3]
         self.assertEqual(described(row), ("10GE", 1049064, True, []))
+
+
+def linked_row(negotiated, speed_bps):
+    rc = rc_for()
+    data = load("telemetry_interfaces.json")
+    rc.replies[tel.IF_PATH] = data
+    items = data["Cisco-IOS-XE-interfaces-oper:interface"]
+    item = next(i for i in items if i["name"] == "TenGigabitEthernet1/1/3")
+    item.update(name="TenGigabitEthernet1/0/37", speed=str(speed_bps))
+    item["ether-state"]["negotiated-port-speed"] = negotiated
+    return backend("Te1/0/37", "Te1/0/37", rc).table()[0]
+
+
+class LinkSpeedTest(unittest.TestCase):
+    def test_mbps(self):
+        for bps, rate in ((10_000_000, 10), (100_000_000, 100), (1_000_000_000, 1000), (2_500_000_000, 2500),
+                          (5_000_000_000, 5000), (10_000_000_000, 10000), (0, 0), (None, 0)):
+            self.assertEqual(cisco.mbps(bps), rate, bps)
+
+    def test_the_nominal_speed_is_used_without_a_negotiated_one(self):
+        for bps, rate in ((2_500_000_000, 2500), (5_000_000_000, 5000)):
+            row = linked_row("speed-unknown", bps)
+            self.assertEqual((row["media"], row["up"], row["speed"]), ("10GE", True, rate))
+
+    def test_a_negotiated_speed_wins(self):
+        self.assertEqual(linked_row("speed-1gb", 5_000_000_000)["speed"], 1000)
 
 
 class SettingsTest(unittest.TestCase):

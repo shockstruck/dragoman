@@ -489,7 +489,9 @@ def _int(v):
 
 def mbps(speed_bps):
     s = int(speed_bps or 0)
-    return 10000 if s >= 10_000_000_000 else 1000 if s >= 1_000_000_000 else 100 if s >= 100_000_000 else 10 if s else 0
+    steps = ((10_000_000_000, 10000), (5_000_000_000, 5000), (2_500_000_000, 2500), (1_000_000_000, 1000),
+             (100_000_000, 100))
+    return next((rate for floor, rate in steps if s >= floor), 10 if s else 0)
 
 
 class CiscoBackend(Stacked, Backend):
