@@ -14,7 +14,8 @@ The binary comes with each release, by the switch's processor (`uname -m`, and `
 |---|---|
 | `dragoman-switch-linux-mips-softfloat` | big-endian MIPS: every Realtek switch OpenWrt supports (`mips_24kc`, `mips_4kec`) |
 | `dragoman-switch-linux-mipsle-softfloat` | little-endian MIPS (`mipsel_...`) |
-| `dragoman-switch-linux-armv7` | 32-bit ARM with an FPU (`arm_cortex-a...`) |
+| `dragoman-switch-linux-armv7` | 32-bit ARMv7 with an FPU: a `DISTRIB_ARCH` that names one (`arm_cortex-a7_neon-vfpv4`, `arm_cortex-a9_vfpv3-d16`) |
+| `dragoman-switch-linux-armv7-softfloat` | 32-bit ARMv7 without one, or whose OpenWrt kernel leaves it off: a bare `arm_cortex-a9` (`bcm53xx`, such as the Meraki MX64 and MX65) |
 | `dragoman-switch-linux-arm64` | 64-bit ARM (`aarch64_...`) |
 
 Only the first has run on a switch. To build it, from `switch/` (Go 1.27; `docs/switch.md`, "Building and testing", for the

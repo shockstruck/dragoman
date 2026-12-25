@@ -817,7 +817,8 @@ From `switch/`, with Go 1.27:
     go vet ./... && go test ./...
     CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat go build -trimpath -ldflags="-s -w" -o dragoman-switch ./cmd/dragoman-switch
 
-For another processor change `GOARCH`: `mips` and `mipsle` with `GOMIPS=softfloat`, `arm` with `GOARM=7`, `arm64`. OpenWrt builds
+For another processor change `GOARCH`: `mips` and `mipsle` with `GOMIPS=softfloat`, `arm` with `GOARM=7`
+(`GOARM=7,softfloat` without an FPU), `arm64`. OpenWrt builds
 all four Realtek families as big-endian MIPS (`mips`). The stripped binary is 4.5 to 5.4 MB; in an image's compressed
 root file system it takes about 1.5 MB, copied onto a running switch about the same of the overlay (JFFS2 compresses less
 well: 2 to 2.5 MB). Many boards have 16 MB of flash in all, 7 to 15.5 MB of it for OpenWrt and its settings: `-probe` prints what is free.
