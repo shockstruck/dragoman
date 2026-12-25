@@ -50,6 +50,9 @@ field. Every port named must be a `TenGigabitEthernet` port in `CISCO_PORTS`, or
 every `TenGigabitEthernet` port is reported as SFP+. A speed forced in UniFi on any `TenGigabitEthernet` port is
 logged and not sent, because the values IOS takes above 2.5G are not confirmed.
 
+The IOS XE 16.12.15 model has no negotiated-speed value for 2.5G or 5G, so the interface's `speed` is used instead
+for those rates. Whether a 3850 puts the real link rate there is **not proven on hardware**.
+
 **Not proven on hardware:** no multigigabit Catalyst has run this, and no controller has been shown these ports.
 
 ### Network module ports
