@@ -1,8 +1,8 @@
 # Horaco backend (web-managed 2.5G switches with an RTL8372 or RTL8373)
 
-> **Warning: writing has never run on a physical switch.** Reading and writing ran against six of the vendors' own firmwares in an
-> emulator ("Proven, and not"). It changes nothing until you set `HORACO_APPLY=1`. Read "Trying it safely" before you do. If you own
-> one of these switches, a report of what the agent shows on it, read-only, is what it needs next.
+> **Warning: writing has never run on a physical switch.** Showing has run on one, an HC-SWTGW218AS on firmware V1.9.1 (issue #93).
+> Reading and writing ran against six of the vendors' own firmwares in an emulator ("Proven, and not"). It changes nothing until you
+> set `HORACO_APPLY=1`. Read "Trying it safely" before you do. If you own one of these switches, a dry run on it is what it needs next.
 
 `DEVICE_BACKEND=horaco` puts one of the small web-managed 2.5G switches behind the UniFi controller, through its web pages: most have
 no API, SNMP or command line. Horaco, Sodola, keepLINK, Hasivo, AMPCOM and others sell them with much the same pages. There are two
@@ -175,13 +175,18 @@ until it changes. In all, 400 cases.
 On a UniFi Network 10.6.109 lab controller, V1.9.1 and V200.1.16: adopted over inform, the first push held, the switch's settings written into the
 controller, then ports moved to other VLANs, tagged and untagged, one disabled and enabled, and a change of the uplink's VLAN refused.
 
+On a physical switch, an HC-SWTGW218AS on V1.9.1 with 8 + 1 ports (issue #93; dragoman 0.16.0, read-only, UniFi Network 10.6.111):
+adopted, and the link speeds of all nine ports (100M, 1G and 2.5G, and 10G on the SFP+ port), the uplink and the clients per port and
+VLAN were read. In the emulator that model ran V200.1.16 only, so the agent does not write to it on V1.9.1.
+
 What the pages mean was first read from [terraform-provider-hrui](https://github.com/brennoo/terraform-provider-hrui) (no code taken).
 
 Not proven:
 
-- **anything on a physical switch**: the restart that undoes a change, how long each form takes, a page that differs in a detail;
+- **any change to a physical switch**: the restart that undoes it, how long each form takes, a page that differs in a detail;
+- firmware V200.x on a physical switch, reading included;
 - that traffic is separated: the emulator shows the switch's settings, and no frames were sent through its ports to check them;
-- a link on an SFP+ port, a 10G or 5G link, an aggregation with LACP, counters above 32 bits, other controller versions.
+- a 5G link, a 10G link on a copper port, an aggregation with LACP, counters above 32 bits, other controller versions.
 
 ## What PoE would need
 

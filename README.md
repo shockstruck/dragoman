@@ -29,7 +29,7 @@ your UniFi gear.
 | **Juniper** EX and QFX (ELS) | Show and change: starting point | A virtual switch only | [junos](docs/junos.md) |
 | **Brocade, Ruckus** ICX | Show and change: starting point | Showing: a real ICX7250. Changing: a simulated switch only | [fastiron](docs/fastiron.md) |
 | **Ubiquiti EdgeSwitch** | Show and change: starting point | Showing: a real ES-16-XG. Changing: a simulated switch only | [edgeswitch](docs/edgeswitch.md) |
-| **Horaco**, Sodola, keepLINK and similar 2.5G | Show and change: starting point | The makers' firmware in an emulator; no real switch | [horaco](docs/horaco.md) |
+| **Horaco**, Sodola, keepLINK and similar 2.5G | Show and change: starting point | Showing: a real HC-SWTGW218AS. Changing: the makers' firmware in an emulator only | [horaco](docs/horaco.md) |
 | **TP-Link Omada, Netgear**, others with SNMP | Show only: starting point | Other makers' virtual switches; no TP-Link or Netgear | [snmp](docs/snmp.md) |
 
 - **Working** means used on a real network. Each guide says what was proven and what was not.

@@ -1,7 +1,7 @@
 # Contributing
 
-Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper, Horaco and
-SNMP backends have run on virtual switches only, the MikroTik RouterOS one has only read a real one, and the Brocade and
+Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper and
+SNMP backends have run on virtual switches only, the MikroTik RouterOS and Horaco ones have only read a real one, and the Brocade and
 Ruckus ICX, SwOS Lite and TP-Link Easy Smart ones have run on one switch each: they are starting points for somebody with
 the hardware to finish.
 This page is what a change needs to be merged.
@@ -86,8 +86,9 @@ at the top. These exist and need somebody with the hardware:
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
 - **MikroTik SwOS Lite** (`docs/swos.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each run on one switch: reports from
   other models are what they need next.
-- **Horaco** and the same switches under other brands (`docs/horaco.md`) have run on the vendors' firmware in an emulator only: a
-  read-only report from a physical one comes first, then a dry run, then writing on a port that does not matter. PoE is missing.
+- **Horaco** and the same switches under other brands (`docs/horaco.md`): showing has run on one HC-SWTGW218AS, changing on the
+  vendors' firmware in an emulator only. A dry run on a physical one comes first, then writing on a port that does not matter, and
+  reports from other models. PoE is missing.
 - **Juniper EX and QFX** has run on a virtual Juniper only (`docs/junos.md`): a report of what it reads from a physical switch
   comes first.
 - **Brocade and Ruckus ICX** (`docs/fastiron.md`): showing has run on one ICX7250, changing on a simulated switch only. A report of a
